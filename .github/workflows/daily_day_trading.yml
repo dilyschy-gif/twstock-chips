@@ -50,6 +50,10 @@ jobs:
           ARGS=""
           if [ "${{ github.event.inputs.backfill }}" != "" ] && [ "${{ github.event.inputs.backfill }}" != "0" ]; then
             ARGS="$ARGS --backfill ${{ github.event.inputs.backfill }}"
+          elif [ "${{ github.event_name }}" = "schedule" ]; then
+            # 排程執行預設往回補 7 天：GitHub 排程常延遲數小時才跑，
+            # 若只抓當天會因錯過收盤時段而抓空；已存在的日檔不會重抓。
+            ARGS="$ARGS --backfill 7"
           fi
           if [ "${{ github.event.inputs.force }}" = "true" ]; then
             ARGS="$ARGS --force"
@@ -59,7 +63,7 @@ jobs:
       - name: 檢查產出
         run: |
           test -s public/data/day-trading/day-trading.json || {
-            echo "day-trading.json 不存在或為空，中止"; exit 1; }
+            echo "day-trading.json 不存在或為空，中止" ; exit 1; }
           python - <<'PY'
           import json, sys
           d = json.load(open("public/data/day-trading/day-trading.json", encoding="utf-8"))
