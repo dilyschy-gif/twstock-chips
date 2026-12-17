@@ -10,6 +10,9 @@ let datasets = { main: [...demoStocks], contrarian: [], brewing: [], v_reversal:
 let currentMode = "main";
 let dataSource = "Demo";
 let datasetMeta = {};
+let signalPerformance = null;
+let showAllWatch = false;
+const WATCH_PREVIEW_LIMIT = 30;
 let chartState = null;
 let chartRangeDays = 60;
 let chartTooltipPinned = false;
@@ -98,6 +101,9 @@ const elements = {
   loadBtn: document.getElementById("loadBtn"),
   totalCount: document.getElementById("totalCount"),
   strongCount: document.getElementById("strongCount"),
+  datasetWarning: document.getElementById("datasetWarning"),
+  showAllBtn: document.getElementById("showAllBtn"),
+  perfSummary: document.getElementById("perfSummary"),
   watchCount: document.getElementById("watchCount"),
   dataSource: document.getElementById("dataSource"),
   lastUpdated: document.getElementById("lastUpdated"),
@@ -148,6 +154,9 @@ function normalizeStock(item) {
     // 逐檔資料日：由 export_sheet_to_data_json.py 從 chipsDetail 解析。
     // README 檢驗流程第 4 步「新鮮度」用得到——掛舊日期代表該股所屬市場資料缺漏。
     dataDate: String(item.data_date ?? item.dataDate ?? "").trim(),
+    isStale: Boolean(item.is_stale),
+    targetReached: Boolean(item.target_reached),
+    remainingUpsidePct: numberOrNull(item.remaining_upside_pct),
     vState: String(item.v_state ?? item.vState ?? "").trim(),
     leftDropPct: numberOrNull(item.left_drop_pct ?? item.leftDropPct),
     rsi14: numberOrNull(item.rsi14),
@@ -325,8 +334,16 @@ function buildExitLevels(stock) {
 
   const price = stock.price;
   if (usable(stock.nTarget)) {
-    const reached = usable(price) && price >= stock.nTarget;
-    parts.push((reached ? "✓已達停利 " : "停利 ") + formatPrice(stock.nTarget));
+    const reached = stock.targetReached || (usable(price) && price >= stock.nTarget);
+    const upside = Number.isFinite(stock.remainingUpsidePct)
+      ? stock.remainingUpsidePct
+      : (usable(price) ? (stock.nTarget / price - 1) * 100 : null);
+    if (reached) {
+      parts.push("✓已達 N 目標 " + formatPrice(stock.nTarget));
+    } else {
+      parts.push("N 目標 " + formatPrice(stock.nTarget) +
+        (upside !== null ? "（剩餘空間 " + upside.toFixed(1) + "%）" : ""));
+    }
   }
   if (usable(stock.startPrice)) {
     const broken = usable(price) && price <= stock.startPrice;
@@ -345,8 +362,53 @@ function renderModeText() {
   elements.dataSource.textContent = meta.sheet_tab || dataSource;
 }
 
+function renderDatasetWarning() {
+  if (!elements.datasetWarning) return;
+  const meta = datasetMeta[currentMode] || {};
+  const warning = meta.warning || (meta.stale ? "此分頁資料日不明，名單可能不是最新交易日。" : "");
+  elements.datasetWarning.textContent = warning ? "⚠ " + warning : "";
+  elements.datasetWarning.style.display = warning ? "" : "none";
+}
+
+function renderPerformance() {
+  if (!elements.perfSummary) return;
+  if (!signalPerformance) {
+    elements.perfSummary.textContent = "訊號績效：尚無資料（下一次匯出後顯示）。";
+    return;
+  }
+  const parts = ["訊號績效（正式訊號累計 " + (signalPerformance.total_signals || 0) + " 筆）"];
+  const horizons = signalPerformance.horizons || {};
+  ["5", "10", "20"].forEach((h) => {
+    const item = horizons[h];
+    if (!item || !item.n) {
+      parts.push(h + "日：樣本不足（n=0）");
+    } else {
+      parts.push(h + "日：n=" + item.n + "，勝率 " + item.win_rate_pct + "%，平均 " +
+        item.avg_return_pct + "%，中位數 " + item.median_return_pct + "%");
+    }
+  });
+  if (signalPerformance.note) parts.push(signalPerformance.note);
+  elements.perfSummary.textContent = parts.join("｜");
+}
+
 function render() {
-  const filteredStocks = getFilteredStocks();
+  renderDatasetWarning();
+  renderPerformance();
+  let filteredStocks = getFilteredStocks();
+  // watch 預設只顯示分數前 30 檔（strong/risk 全顯示），可展開。
+  const watchStocks = filteredStocks.filter((stock) => stock.signal === "watch")
+    .slice().sort((a, b) => b.score - a.score);
+  const hiddenWatch = showAllWatch ? 0 : Math.max(0, watchStocks.length - WATCH_PREVIEW_LIMIT);
+  if (hiddenWatch > 0) {
+    const keep = new Set(watchStocks.slice(0, WATCH_PREVIEW_LIMIT).map((stock) => stock.code));
+    filteredStocks = filteredStocks.filter((stock) => stock.signal !== "watch" || keep.has(stock.code));
+  }
+  if (elements.showAllBtn) {
+    elements.showAllBtn.style.display = (hiddenWatch > 0 || showAllWatch) ? "" : "none";
+    elements.showAllBtn.textContent = showAllWatch
+      ? "收合觀察清單"
+      : "展開全部觀察清單（另有 " + hiddenWatch + " 檔）";
+  }
   const stocks = activeStocks();
   const strongCount = stocks.filter((stock) => stock.signal === "strong").length;
   const watchCount = stocks.filter((stock) => stock.signal === "watch").length;
@@ -364,7 +426,8 @@ function render() {
   }
 
   elements.stockRows.innerHTML = filteredStocks.map((stock) => {
-    const note = stock.marketLight ? "[" + stock.marketLight + "] " + stock.note : stock.note;
+    const staleTag = stock.isStale ? "⚠資料較舊（" + (stock.dataDate || "日期不明") + "）｜" : "";
+    const note = staleTag + (stock.marketLight ? "[" + stock.marketLight + "] " + stock.note : stock.note);
     const exitLevels = buildExitLevels(stock);
     const exitAlert = exitLevels.includes("已達") || exitLevels.includes("已破") || exitLevels.includes("已失效");
     const exitCell = exitAlert
@@ -433,6 +496,7 @@ async function loadJsonData() {
       isDemo: false
     };
 
+    signalPerformance = payload.signal_performance || null;
     dataSource = payload.source || "data.json";
     render();
 
@@ -451,6 +515,7 @@ async function loadJsonData() {
     datasets = { main: [...demoStocks], contrarian: [], brewing: [], v_reversal: [] };
     payloadMeta = { generatedAt: "", generatedAtTaipei: "", dataDate: "", isDemo: true };
     datasetMeta = {};
+    signalPerformance = null;
     render();
     setStatus("使用示範資料", error.message);
   }
@@ -1077,6 +1142,9 @@ if (elements.vReversalModeBtn) {
   elements.vReversalModeBtn.addEventListener("click", () => setMode("v_reversal"));
 }
 elements.runBtn.addEventListener("click", runFrontendProgram);
+if (elements.showAllBtn) {
+  elements.showAllBtn.addEventListener("click", () => { showAllWatch = !showAllWatch; render(); });
+}
 elements.loadBtn.addEventListener("click", loadJsonData);
 elements.stockSearch.addEventListener("input", render);
 elements.signalFilter.addEventListener("change", render);

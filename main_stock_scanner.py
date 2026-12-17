@@ -70,6 +70,11 @@ SHEET_PROGRESS = "掃描進度"
 SHEET_SIGNAL_HISTORY = "訊號歷史"
 
 MIN_VOLUME_LOTS = 300
+# 法人買超雙門檻（2026-12-17 新增）：三法人合計至少 50 張，
+# 且占當日成交量至少 1%，才算「法人買超」。避免買超 4、5 張的雜訊
+# 也能拿到徽章、甚至列入正式名單。
+MIN_INSTITUTIONAL_LOTS = 50
+MIN_INSTITUTIONAL_VOLUME_RATIO = 0.01
 FORMAL_THRESHOLD = 60
 OBSERVE_THRESHOLD = 30
 REQUEST_SLEEP_SECONDS = 0.12
@@ -637,7 +642,12 @@ def score_stock(stock: Dict, indicators: Dict, chip: Dict) -> Dict:
     foreign_streak = chip.get("foreign_streak", 0)
     chips_score = chip.get("chips_score", 0)
 
-    institutional_buy = latest_total > 0
+    volume_lots = indicators.get("volume_lots", 0) or 0
+    institutional_ratio = (latest_total / volume_lots) if volume_lots > 0 else 0.0
+    institutional_buy = (
+        latest_total >= MIN_INSTITUTIONAL_LOTS
+        and institutional_ratio >= MIN_INSTITUTIONAL_VOLUME_RATIO
+    )
     neckline_breakout = indicators["neckline_breakout"]
     swing_new_high = indicators["swing_new_high"]
     volume_ok = indicators["volume_lots"] >= MIN_VOLUME_LOTS
@@ -668,7 +678,16 @@ def score_stock(stock: Dict, indicators: Dict, chip: Dict) -> Dict:
 
     composite = min(round(tech_score + chips_score + vol_score, 1), 100)
 
-    formal_ready = institutional_buy and neckline_breakout and swing_new_high and volume_ok and composite >= FORMAL_THRESHOLD
+    # N 字目標已達標（現價 >= 目標）不得列入正式：目標是舊頸線推算的，
+    # 突破後不重算，達標後再列正式會讓「強勢」與「目標在下方」互相矛盾。
+    close_price = indicators.get("close", 0) or 0
+    n_target = indicators.get("n_target", 0) or 0
+    target_reached = bool(n_target > 0 and close_price >= n_target)
+    target_upside_pct = ((n_target / close_price - 1) * 100) if close_price > 0 and n_target > 0 else None
+    formal_ready = (
+        institutional_buy and neckline_breakout and swing_new_high
+        and volume_ok and composite >= FORMAL_THRESHOLD and not target_reached
+    )
     observe_ready = institutional_buy and composite >= OBSERVE_THRESHOLD
 
     badges = []
@@ -720,8 +739,15 @@ def score_stock(stock: Dict, indicators: Dict, chip: Dict) -> Dict:
         category = "觀察"
 
     block_reason = ""
-    if institutional_buy and not formal_ready:
+    if not formal_ready and (latest_total > 0 or observe_ready):
         missing = []
+        if not institutional_buy:
+            missing.append(
+                f"法人買超未達門檻（合計{latest_total:.0f}張，占量{institutional_ratio * 100:.2f}%；"
+                f"需≥{MIN_INSTITUTIONAL_LOTS}張且占量≥{MIN_INSTITUTIONAL_VOLUME_RATIO * 100:.0f}%）"
+            )
+        if target_reached:
+            missing.append("已達N字目標")
         if not neckline_breakout:
             missing.append("未突破N字頸線")
         if not swing_new_high:
@@ -746,6 +772,9 @@ def score_stock(stock: Dict, indicators: Dict, chip: Dict) -> Dict:
         "vol_score": vol_score,
         "composite": composite,
         "block_reason": block_reason,
+        "institutional_ratio": institutional_ratio,
+        "target_reached": target_reached,
+        "target_upside_pct": target_upside_pct,
     }
 
 

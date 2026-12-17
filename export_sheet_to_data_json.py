@@ -29,9 +29,11 @@ data_date 從哪來：
 """
 
 import datetime
+import glob
 import json
 import os
 import re
+import statistics
 from typing import Dict, List, Optional, Tuple
 
 try:
@@ -134,7 +136,7 @@ def build_col_map(headers: List[str]) -> Dict[str, int]:
         # 「分類」是 2026-08 起 main_stock_scanner.py 使用的正式標題。
         # 「命中率」是修正前的誤植標題，保留在別名中，讓尚未重跑主掃描的
         # 舊資料仍可正確解析（重跑後標題會自動換成「分類」）。
-        "category": ["分類", "命中率", "category", "結果", "狀態"],
+        "category": ["分類", "類別", "命中率", "category", "結果", "狀態"],
         "score": ["compositeScore", "totalScore", "score", "分數", "總分", "抗跌分數", "V分數"],
         "tech_score": ["techScore", "技術分"],
         "chips_score": ["chipsScore", "籌碼分"],
@@ -230,7 +232,7 @@ def frontend_signal(category: str, badges: str, score: float, mode: str = "main"
     if mode == "contrarian":
         if "紅" in text or "淘汰" in text or score < 40:
             return "risk"
-        if "綠" in text or "強" in text or "通過" in text or score >= 70:
+        if "正式" in text or "綠" in text or "強" in text or "通過" in text or score >= 70:
             return "strong"
         return "watch"
 
@@ -284,7 +286,17 @@ def row_to_stock(row: List[str], col: Dict[str, int], mode: str, defaults: Optio
         "market_light": market_light,
         # 逐檔資料日：讓前端可以標出「這一檔的籌碼掛的是舊日期」，
         # 對應 README 檢驗流程第 4 步「新鮮度」。
-        "data_date": row_data_date(row, col, mode),
+        "data_date": row_data_date(row, col, mode) or parse_any_date(defaults.get("掃描時間", "")),
+        "is_stale": False,  # read_sheet_rows 依該分頁最新資料日回填
+        "target_reached": bool(
+            parse_num(get_cell(row, col, "n_target")) > 0
+            and parse_num(get_cell(row, col, "price")) >= parse_num(get_cell(row, col, "n_target"))
+        ),
+        "remaining_upside_pct": (
+            round((parse_num(get_cell(row, col, "n_target")) / parse_num(get_cell(row, col, "price")) - 1) * 100, 2)
+            if parse_num(get_cell(row, col, "price")) > 0 and parse_num(get_cell(row, col, "n_target")) > 0
+            else None
+        ),
         # 退場參考價位。注意這是「價位」不是「訊號」——程式不會叫你賣，
         # 只是把一直存在試算表裡的兩個數字帶到看得見的地方。
         "n_target": parse_num(get_cell(row, col, "n_target")),
@@ -335,6 +347,10 @@ def read_sheet_rows(sh, sheet_name: str, mode: str) -> Tuple[List[Dict], Optiona
 
     dates = [stock.get("data_date", "") for stock in stocks if stock.get("data_date")]
     data_date = max(dates) if dates else ""
+    # 逐檔新鮮度：data_date 不是該分頁最新交易日（或解析不到）就標 is_stale，
+    # 前端顯示「資料較舊」，不要混在最新名單裡假裝是同一天的訊號。
+    for stock in stocks:
+        stock["is_stale"] = bool(data_date) and stock.get("data_date", "") != data_date
     return stocks, sheet_name, data_date
 
 
@@ -350,6 +366,118 @@ def read_optional_first_sheet(sh, sheet_names: List[str], mode: str) -> Tuple[Li
                 return [], sheet_name, ""
             raise
     return [], None, ""
+
+
+# ── 訊號績效追蹤（2026-12-17 新增）──────────────────────────────
+# 資料來源：主掃描已累積在 Sheet「訊號歷史」分頁（資料日/代號/名稱/市場/
+# 分類/收盤價/compositeScore/badges），export 只讀不寫。
+# 未來報酬用 repo 內 public/data/foreign-chips/daily/*.json 的收盤價計算
+# （update-data-json workflow 的 checkout 含這些檔案，且只 commit data.json，
+# 所以彙總結果直接放進 data.json 的 signal_performance，不新增檔案）。
+# 樣本不足時誠實回報 n，不編造勝率。任何失敗都回傳帶 note 的空彙總，
+# 絕不讓績效計算拖垮 data.json 匯出。
+SIGNAL_HISTORY_SHEET = os.environ.get("SIGNAL_HISTORY_SHEET", "訊號歷史")
+FOREIGN_DAILY_GLOB = os.environ.get(
+    "FOREIGN_DAILY_GLOB", "public/data/foreign-chips/daily/*.json"
+)
+PERF_HORIZONS = (5, 10, 20)
+
+
+def load_close_series() -> Tuple[List[str], Dict[str, Dict[str, float]]]:
+    """回傳 (交易日清單 YYYY-MM-DD, {日期: {代號: 收盤價}})。"""
+    series: Dict[str, Dict[str, float]] = {}
+    for path in sorted(glob.glob(FOREIGN_DAILY_GLOB)):
+        try:
+            with open(path, encoding="utf-8") as f:
+                payload = json.load(f)
+        except Exception:
+            continue
+        raw_date = safe_text(payload.get("date", ""))
+        if len(raw_date) == 8 and raw_date.isdigit():
+            date = f"{raw_date[:4]}-{raw_date[4:6]}-{raw_date[6:8]}"
+        else:
+            date = parse_any_date(raw_date)
+        if not date:
+            continue
+        closes = {}
+        for item in payload.get("items", []):
+            code = safe_text(item.get("code", ""))
+            close = parse_num(item.get("close", 0))
+            if code and close > 0:
+                closes[code] = close
+        if closes:
+            series[date] = closes
+    return sorted(series.keys()), series
+
+
+def build_signal_performance(sh) -> Dict:
+    result: Dict = {
+        "source": f"Google Sheet「{SIGNAL_HISTORY_SHEET}」＋外資籌碼日檔收盤價",
+        "total_signals": 0,
+        "horizons": {},
+        "recent": [],
+        "note": "",
+    }
+    try:
+        ws = sh.worksheet(SIGNAL_HISTORY_SHEET)
+        values = ws.get_all_values()
+    except Exception as exc:
+        result["note"] = f"讀不到訊號歷史分頁（{exc}），尚無績效樣本"
+        return result
+    if len(values) < 2:
+        result["note"] = "訊號歷史尚無資料列"
+        return result
+
+    header = [safe_text(c) for c in values[0]]
+    idx = {name: i for i, name in enumerate(header)}
+
+    def cell(row, name):
+        i = idx.get(name)
+        return safe_text(row[i]) if i is not None and i < len(row) else ""
+
+    signals = []
+    seen = set()
+    for row in values[1:]:
+        if cell(row, "分類") != "正式":
+            continue
+        date = parse_any_date(cell(row, "資料日"))
+        code = cell(row, "代號")
+        close = parse_num(cell(row, "收盤價"))
+        if not date or not code or close <= 0 or (date, code) in seen:
+            continue
+        seen.add((date, code))
+        signals.append({
+            "date": date, "code": code, "name": cell(row, "名稱"),
+            "close": close, "score": parse_num(cell(row, "compositeScore")),
+            "badges": cell(row, "badges"),
+        })
+    signals.sort(key=lambda x: (x["date"], x["code"]))
+    result["total_signals"] = len(signals)
+    result["recent"] = signals[-50:]
+
+    trade_dates, closes_by_date = load_close_series()
+    date_index = {d: i for i, d in enumerate(trade_dates)}
+    for horizon in PERF_HORIZONS:
+        returns = []
+        for sig in signals:
+            i = date_index.get(sig["date"])
+            if i is None or i + horizon >= len(trade_dates):
+                continue
+            future_close = closes_by_date.get(trade_dates[i + horizon], {}).get(sig["code"])
+            if future_close:
+                returns.append((future_close / sig["close"] - 1) * 100)
+        result["horizons"][str(horizon)] = {
+            "n": len(returns),
+            "win_rate_pct": round(sum(1 for r in returns if r > 0) / len(returns) * 100, 1) if returns else None,
+            "avg_return_pct": round(statistics.mean(returns), 2) if returns else None,
+            "median_return_pct": round(statistics.median(returns), 2) if returns else None,
+        }
+    if not trade_dates:
+        result["note"] = "找不到外資籌碼日檔，無法計算未來報酬（僅記錄訊號）"
+    elif not any(h["n"] for h in result["horizons"].values()):
+        result["note"] = "訊號尚未到期或日檔涵蓋不足，勝率待樣本累積"
+    return result
+
 
 
 def export_data_json():
@@ -383,6 +511,7 @@ def export_data_json():
         "stocks": main_stocks,
         "contrarian_stocks": contrarian_stocks,
         "v_reversal_stocks": v_reversal_stocks,
+        "signal_performance": build_signal_performance(sh),
         "datasets": {
             "main": {
                 "label": "主升段",
@@ -395,6 +524,10 @@ def export_data_json():
                 "sheet_tab": contrarian_tab,
                 "count": len(contrarian_stocks),
                 "data_date": contrarian_date,
+                # 逆勢名單來源是「選股結果」子集，與主升段重疊屬設計；
+                # 但解析不到資料日時必須明示 stale，前端顯示警告。
+                "stale": not bool(contrarian_date),
+                "warning": "" if contrarian_date else "逆勢抗跌資料日解析不到，名單可能不是最新交易日",
             },
             "v_reversal": {
                 "label": "V型反轉",
