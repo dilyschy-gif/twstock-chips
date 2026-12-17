@@ -496,26 +496,34 @@ def fetch_daily_history(code: str, market: str) -> Optional[List[Dict]]:
         return None
 
 
-def fetch_market_change_pct() -> float:
-    """讀取加權指數當日漲跌，避免大盤大漲時把被動反彈誤判為個股轉強。"""
+def fetch_market_changes_by_date() -> Optional[Dict[str, float]]:
+    """讀取加權指數近月每日漲跌 {日期: %}，供 V 型用觸發當日相對強弱判定。
+
+    抓不到回傳 None（fail-closed：V 型不豁免相對強弱），不再以 0% 假裝。
+    """
     url = "https://query1.finance.yahoo.com/v8/finance/chart/%5ETWII"
-    params = {"range": "5d", "interval": "1d"}
+    params = {"range": "1mo", "interval": "1d"}
     headers = {"User-Agent": "Mozilla/5.0"}
     try:
         response = requests.get(url, params=params, headers=headers, timeout=12)
         response.raise_for_status()
         result = (response.json().get("chart", {}).get("result") or [])[0]
-        closes = [
-            float(value)
-            for value in result.get("indicators", {}).get("quote", [{}])[0].get("close", [])
-            if value is not None
+        timestamps = result.get("timestamp") or []
+        closes = result.get("indicators", {}).get("quote", [{}])[0].get("close", [])
+        pairs = [
+            (datetime.datetime.fromtimestamp(ts, tz=TAIPEI_TZ).strftime("%Y-%m-%d"), float(c))
+            for ts, c in zip(timestamps, closes) if c is not None
         ]
-        if len(closes) < 2 or not closes[-2]:
-            return 0.0
-        return round((closes[-1] - closes[-2]) / closes[-2] * 100, 2)
+        if len(pairs) < 2:
+            return None
+        changes = {}
+        for (prev_date, prev_close), (date, close) in zip(pairs, pairs[1:]):
+            if prev_close:
+                changes[date] = round((close - prev_close) / prev_close * 100, 2)
+        return changes or None
     except Exception as exc:
-        print(f"[WARN] 加權指數資料失敗，V型相對強弱暫以0%計：{exc}")
-        return 0.0
+        print(f"[WARN] 加權指數資料失敗，V型相對強弱 fail-closed（不豁免）：{exc}")
+        return None
 
 
 def calc_indicators(history: List[Dict]) -> Dict:
@@ -979,8 +987,14 @@ def run_main_scan():
     print(f"讀取股票資料庫：{len(stocks)} 檔")
     chips = read_chip_streaks(gc)
     print(f"讀取籌碼資料：{len(chips)} 檔")
-    market_change_pct = fetch_market_change_pct()
-    print(f"加權指數當日漲跌：{market_change_pct:+.2f}%")
+    market_changes = fetch_market_changes_by_date()
+    data_date = resolve_data_date(chips)
+    market_change_pct = (market_changes or {}).get(data_date)
+    if market_change_pct is None:
+        print(f"[WARN] 無 {data_date} 加權指數漲跌，V型相對強弱 fail-closed")
+    else:
+        print(f"加權指數 {data_date} 漲跌：{market_change_pct:+.2f}%")
+    v_funnel: Dict[str, int] = {}
     stocks = build_scan_universe(stocks, chips)
     stock_codes = {stock["code"] for stock in stocks}
     matched_chip_codes = stock_codes.intersection(set(chips.keys()))
@@ -1022,7 +1036,13 @@ def run_main_scan():
         indicators = calc_indicators(history)
         chip = chips.get(code, {})
         score = score_stock(stock, indicators, chip)
-        v_result = evaluate_v_reversal(history, chip, market_change_pct)
+        v_result = evaluate_v_reversal(
+            history, chip,
+            market_change_pct=market_change_pct,
+            market_change_by_date=market_changes,
+            expected_latest_date=data_date,
+            funnel=v_funnel,
+        )
         if v_result:
             if v_result["state"] == "VX":
                 stats["v_failed"] += 1
@@ -1068,7 +1088,6 @@ def run_main_scan():
 
     # 訊號歷史：唯一會累積的資料，也是未來算命中率的唯一來源。
     # 包在 try/except 裡——這裡壞掉絕不能連累已經寫好的名單。
-    data_date = resolve_data_date(chips)
     if os.environ.get("SKIP_SIGNAL_HISTORY", "0") == "1":
         print(f"[訊號歷史] SKIP_SIGNAL_HISTORY=1，跳過（資料日 {data_date}）")
     else:
@@ -1091,6 +1110,7 @@ def run_main_scan():
     else:
         print(f"V型反轉名單：{len(v_rows)}（失敗型態另計：{stats['v_failed']}，未輸出）")
     print(f"本次資料日：{data_date}")
+    print(f"[V型 funnel] {v_funnel}")
     print(f"已寫入「{SHEET_SELECTION}」")
     print(f"已寫入「{SHEET_V_REVERSAL}」")
 

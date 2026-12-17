@@ -45,6 +45,24 @@ function formatEtfDate(value) {
   return text.slice(0, 4) + "/" + text.slice(4, 6) + "/" + text.slice(6, 8);
 }
 
+// 資料新鮮度：batch_date 落後 >2 個工作日視為 stale（持股公告本來落後 1 日）。
+// 前端自行計算，即使 JSON 是舊版、來源凍結，也能即時顯示警告。
+function etfTradingDayLag(batchDate) {
+  const text = String(batchDate || "").replaceAll("-", "").replaceAll("/", "");
+  if (!/^\d{8}$/.test(text)) return 999;
+  const start = new Date(Date.UTC(+text.slice(0, 4), +text.slice(4, 6) - 1, +text.slice(6, 8)));
+  const nowTaipei = new Date(new Date().toLocaleString("en-US", { timeZone: "Asia/Taipei" }));
+  const end = new Date(Date.UTC(nowTaipei.getFullYear(), nowTaipei.getMonth(), nowTaipei.getDate()));
+  let lag = 0;
+  const cursor = new Date(start);
+  while (cursor < end) {
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
+    const day = cursor.getUTCDay();
+    if (day >= 1 && day <= 5) lag += 1;
+  }
+  return lag;
+}
+
 function formatGeneratedAt(value) {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return value || "--";
@@ -523,11 +541,24 @@ async function loadActiveEtfs() {
     populateEtfFilter();
     renderActiveEtfs();
     const summary = payload.summary || {};
-    activeEtfElements.runtimeStatus.textContent = "經理人雷達已更新";
-    activeEtfElements.runtimeDetail.textContent =
-      "追蹤" + (summary.tracked_etfs || payload.etfs.length) + "檔；" +
-      "新增" + (summary.added || 0) + "、剔除" + (summary.removed || 0) +
-      "、加碼" + (summary.increased || 0) + "、減碼" + (summary.decreased || 0);
+    const lag = etfTradingDayLag(payload.batch_date);
+    const stale = (payload.freshness && payload.freshness.stale) || lag > 2;
+    const errorCount = payload.errors ? Object.keys(payload.errors).length : 0;
+    if (stale) {
+      activeEtfElements.runtimeStatus.textContent = "⚠ 資料可能未更新";
+      activeEtfElements.runtimeDetail.textContent =
+        "資料停留在 " + formatEtfDate(payload.batch_date) +
+        "（落後約 " + lag + " 個工作日），來源可能未更新，以下為最後成功快照" +
+        (errorCount ? "；本次抓取異常 " + errorCount + " 檔" : "") + "。";
+    } else {
+      activeEtfElements.runtimeStatus.textContent = "經理人雷達已更新";
+      activeEtfElements.runtimeDetail.textContent =
+        "資料日 " + formatEtfDate(payload.batch_date) + "；追蹤" +
+        (summary.tracked_etfs || payload.etfs.length) + "檔；" +
+        "新增" + (summary.added || 0) + "、剔除" + (summary.removed || 0) +
+        "、加碼" + (summary.increased || 0) + "、減碼" + (summary.decreased || 0) +
+        (errorCount ? "；抓取異常沿用快照 " + errorCount + " 檔" : "");
+    }
     const source = payload.source || {};
     activeEtfElements.sourceNote.innerHTML =
       "商品清單：" +

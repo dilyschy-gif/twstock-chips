@@ -166,8 +166,8 @@ def _is_base_ready(context: Dict, for_trigger: bool) -> bool:
 def _trigger_context(
     rows: List[Dict],
     index: int,
-    market_change_pct: float,
-    enforce_relative_strength: bool = True,
+    market_change_pct: Optional[float],
+    funnel: Optional[Dict] = None,
 ) -> Optional[Dict]:
     if index < 20:
         return None
@@ -179,13 +179,17 @@ def _trigger_context(
         return None
     context["current_close"] = current["close"]
     if not _is_base_ready(context, for_trigger=True):
+        if funnel is not None:
+            funnel["base_not_ready"] = funnel.get("base_not_ready", 0) + 1
         return None
 
     candle_range = current["high"] - current["low"]
     body = current["close"] - current["open"]
     upper_wick = current["high"] - max(current["open"], current["close"])
-    close_location = (current["close"] - current["low"]) / candle_range if candle_range else 0.0
-    upper_wick_ratio = upper_wick / candle_range if candle_range else 1.0
+    # 一字漲停：開高低收同價、振幅 0，收盤位置視為最高、無上影。
+    one_word = candle_range == 0 and current["close"] == current["open"]
+    close_location = (current["close"] - current["low"]) / candle_range if candle_range else 1.0
+    upper_wick_ratio = upper_wick / candle_range if candle_range else 0.0
     day_return = (
         (current["close"] - previous["close"]) / previous["close"] * 100
         if previous["close"] else 0.0
@@ -196,7 +200,9 @@ def _trigger_context(
         current["volume"] / context["avg_volume_20"]
         if context["avg_volume_20"] else 0.0
     )
-    relative_strength = day_return - market_change_pct
+    relative_strength = (
+        day_return - market_change_pct if market_change_pct is not None else None
+    )
     locked_limit_up = day_return >= 9.5 and close_location >= 0.95 and upper_wick_ratio <= 0.05
     strong_body = day_return >= 4.0 or body_atr >= 0.8
     reclaimed_pressure = any([
@@ -205,20 +211,32 @@ def _trigger_context(
         current["close"] >= (previous["open"] + previous["close"]) / 2,
     ])
     volume_ok = volume_ratio >= 1.2 or (locked_limit_up and volume_ratio >= 0.45)
-    if market_change_pct >= 3:
-        relative_ok = relative_strength >= 3.0 or locked_limit_up
+    # 大盤漲跌未知時 fail-closed：不豁免相對強弱（鎖漲停本身已是例外）。
+    if locked_limit_up:
+        relative_ok = True
+    elif market_change_pct is None or relative_strength is None:
+        relative_ok = False
+    elif market_change_pct >= 3:
+        relative_ok = relative_strength >= 3.0
     else:
-        relative_ok = relative_strength >= 1.5 or locked_limit_up
+        relative_ok = relative_strength >= 1.5
 
-    if not all([
-        current["close"] > current["open"],
-        strong_body,
-        close_location >= 0.80,
-        upper_wick_ratio <= 0.20,
-        reclaimed_pressure,
-        volume_ok,
-        relative_ok if enforce_relative_strength else True,
-    ]):
+    checks = {
+        "red_candle": current["close"] > current["open"] or (one_word and locked_limit_up),
+        "strong_body": strong_body,
+        "close_location": close_location >= 0.80,
+        "upper_wick": upper_wick_ratio <= 0.20,
+        "reclaimed_pressure": reclaimed_pressure,
+        "volume": volume_ok,
+        "relative_strength": relative_ok,
+    }
+    if funnel is not None:
+        funnel["trigger_candidates"] = funnel.get("trigger_candidates", 0) + 1
+        for name, ok in checks.items():
+            if not ok:
+                key = f"fail_{name}"
+                funnel[key] = funnel.get(key, 0) + 1
+    if not all(checks.values()):
         return None
 
     prior_two_high = max(row["high"] for row in rows[max(0, index - 2):index])
@@ -297,7 +315,7 @@ def _score(context: Dict, trigger: Optional[Dict], chip: Dict) -> int:
             total += 8
         elif trigger["locked_limit_up"]:
             total += 7
-        total += 5 if trigger["relative_strength"] >= 3 or trigger["locked_limit_up"] else 2
+        total += 5 if (trigger["relative_strength"] or 0) >= 3 or trigger["locked_limit_up"] else 2
     return round(min(total, 100))
 
 
@@ -381,27 +399,47 @@ def _build_result(state: str, rows: List[Dict], context: Dict, trigger: Optional
 def evaluate_v_reversal(
     history: List[Dict],
     chip: Optional[Dict] = None,
-    market_change_pct: float = 0.0,
+    market_change_pct: Optional[float] = None,
+    market_change_by_date: Optional[Dict[str, float]] = None,
+    expected_latest_date: Optional[str] = None,
+    funnel: Optional[Dict] = None,
 ) -> Optional[Dict]:
-    """回傳目前 V 狀態與關鍵價位；完全不符合時回傳 None。"""
+    """回傳目前 V 狀態與關鍵價位；完全不符合時回傳 None。
+
+    相對強弱一律用觸發當日的大盤漲跌（market_change_by_date 依日期查，
+    查不到就 fail-closed 不豁免），不得隔日追溯改寫。
+    expected_latest_date 給定時，最後一根 K 棒日期不符（未收盤/過期）
+    直接不判定，避免用未結算資料判 V1/VX。
+    """
     rows = sanitize_history(history)
     chip = chip or {}
+    if funnel is not None:
+        funnel["evaluated"] = funnel.get("evaluated", 0) + 1
     if len(rows) < MIN_HISTORY_DAYS or _has_suspicious_price_gap(rows):
+        if funnel is not None:
+            funnel["insufficient_or_gap"] = funnel.get("insufficient_or_gap", 0) + 1
+        return None
+    if expected_latest_date and rows[-1]["date"] != expected_latest_date:
+        if funnel is not None:
+            funnel["stale_or_unsettled_data"] = funnel.get("stale_or_unsettled_data", 0) + 1
         return None
 
+    by_date = market_change_by_date or {}
     current_index = len(rows) - 1
-    current_trigger = _trigger_context(rows, current_index, market_change_pct)
+    current_market = by_date.get(rows[current_index]["date"], market_change_pct)
+    current_trigger = _trigger_context(rows, current_index, current_market, funnel=funnel)
     if current_trigger:
         return _build_result("V1", rows, current_trigger, current_trigger, chip)
 
     recent_trigger = None
     for days_ago in range(1, 4):
         trigger_index = current_index - days_ago
+        # 用觸發當日大盤漲跌判定；查不到該日資料就 fail-closed，
+        # 不再以 0% + 豁免追溯改寫訊號（鎖漲停仍可成立）。
         candidate = _trigger_context(
             rows,
             trigger_index,
-            market_change_pct=0.0,
-            enforce_relative_strength=False,
+            market_change_pct=by_date.get(rows[trigger_index]["date"]),
         )
         if candidate:
             recent_trigger = candidate

@@ -106,6 +106,17 @@
       "</span>";
   }
 
+  function dtCell(s) {
+    if (s.dt_ratio !== null && s.dt_ratio !== undefined) return fmtPct(s.dt_ratio, 1);
+    // 上櫃無官方當沖統計，明示而非空白（排序時 null 仍墊底，不冒充 0）
+    if (s.dt_status === "no_official_stat" || s.market === "上櫃") {
+      return '<span class="dt-na" title="上櫃無官方當沖統計">無官方統計</span>';
+    }
+    if (s.dt_status === "anomaly") return '<span class="dt-na" title="當沖統計異常，已隱藏">異常</span>';
+    if (s.dt_status === "fetch_failed") return '<span class="dt-na" title="當沖統計抓取失敗">抓取失敗</span>';
+    return "—";
+  }
+
   function applyFilters() {
     var data = state.data;
     if (!data) return;
@@ -154,7 +165,7 @@
         '<td class="num">' + (s.vol_ratio === null ? "—" : s.vol_ratio.toFixed(2) + "x") + "</td>" +
         '<td class="num">' + fmtPct(s.amp30) + "</td>" +
         '<td class="num">' + fmtPct(s.amp_today) + "</td>" +
-        '<td class="num">' + (s.dt_ratio === null ? "—" : fmtPct(s.dt_ratio, 1)) + "</td>" +
+        '<td class="num">' + dtCell(s) + "</td>" +
         "<td>" + condBadges(s.cond) + "</td>" +
         '<td class="num"><span class="score-pill' + (s.score >= 80 ? " high" : "") + '">' +
         s.score + "</span></td>" +

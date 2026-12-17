@@ -708,7 +708,10 @@ def build_report(
 def _score_report_actions(report: dict[str, Any]) -> dict[str, dict[str, Any]]:
     actions: dict[str, dict[str, Any]] = {}
 
-    def add_action(item: dict[str, Any], score: int, label: str) -> None:
+    def add_action(
+        item: dict[str, Any], score: int, label: str,
+        accumulate_pct: bool = True,
+    ) -> None:
         symbol = item["symbol"]
         record = actions.setdefault(
             symbol,
@@ -725,14 +728,17 @@ def _score_report_actions(report: dict[str, Any]) -> dict[str, dict[str, Any]]:
         )
         record["score"] += score
         record["labels"].append(label)
-        record["position_change_pct"] = round(
-            record["position_change_pct"] + item.get("position_change_pct", 0),
-            4,
-        )
-        record["weight_drift_pp"] = round(
-            record["weight_drift_pp"] + item.get("weight_drift_pp", 0),
-            4,
-        )
+        # 同一筆變動的百分比只能計一次：連續加/減碼只是加分標籤，
+        # 不得把同一筆 position_change_pct 重複加總（+10% 變 +20%）。
+        if accumulate_pct:
+            record["position_change_pct"] = round(
+                record["position_change_pct"] + item.get("position_change_pct", 0),
+                4,
+            )
+            record["weight_drift_pp"] = round(
+                record["weight_drift_pp"] + item.get("weight_drift_pp", 0),
+                4,
+            )
 
     for item in report["added"]:
         add_action(item, 3, "新建倉")
@@ -746,7 +752,7 @@ def _score_report_actions(report: dict[str, Any]) -> dict[str, dict[str, Any]]:
         )
         add_action(item, score, "明顯加碼" if score == 2 else "持股增加")
         if item.get("streak", 0) >= 3:
-            add_action(item, 1, "連續加碼")
+            add_action(item, 1, "連續加碼", accumulate_pct=False)
     for item in report["decreased"]:
         score = (
             -2
@@ -755,7 +761,7 @@ def _score_report_actions(report: dict[str, Any]) -> dict[str, dict[str, Any]]:
         )
         add_action(item, score, "明顯減碼" if score == -2 else "持股減少")
         if item.get("streak", 0) <= -3:
-            add_action(item, -1, "連續減碼")
+            add_action(item, -1, "連續減碼", accumulate_pct=False)
     return actions
 
 
@@ -886,6 +892,49 @@ def _history_report(report: dict[str, Any]) -> dict[str, Any]:
     return {key: report.get(key) for key in keys}
 
 
+STALE_LAG_TRADING_DAYS = 2
+
+
+def trading_day_lag(batch_date: str, today: Any = None) -> int:
+    """batch_date 落後今天幾個工作日（不含 batch_date 當天，跳過週末）。
+
+    持股公告本來就落後 1 個交易日，lag > 2 才視為 stale。
+    國定假日未納入，長假後可能多算，寧可多提醒。
+    """
+    from datetime import date as _date, timedelta as _td
+    text = str(batch_date).strip()
+    try:
+        if len(text) == 8 and text.isdigit():  # CMoney 日期格式 YYYYMMDD
+            start = _date(int(text[:4]), int(text[4:6]), int(text[6:8]))
+        else:
+            start = _date.fromisoformat(text[:10])
+    except ValueError:
+        return 999
+    end = today or datetime.now(TAIPEI).date()
+    if end <= start:
+        return 0
+    lag = 0
+    cursor = start
+    while cursor < end:
+        cursor += _td(days=1)
+        if cursor.weekday() < 5:
+            lag += 1
+    return lag
+
+
+def _freshness(batch_date: str, errors: dict[str, str], tracked: int) -> dict[str, Any]:
+    lag = trading_day_lag(batch_date)
+    return {
+        "batch_date": batch_date,
+        "lag_trading_days": lag,
+        "stale": lag > STALE_LAG_TRADING_DAYS,
+        "stale_threshold_trading_days": STALE_LAG_TRADING_DAYS,
+        "errors_count": len(errors),
+        "error_codes": sorted(errors),
+        "all_fetch_failed": tracked > 0 and len(errors) >= tracked,
+    }
+
+
 def _summary(reports: list[dict[str, Any]], batch_date: str) -> dict[str, Any]:
     return {
         "tracked_etfs": len(reports),
@@ -917,6 +966,7 @@ def _payload_signature(payload: dict[str, Any]) -> dict[str, Any]:
             "consensus",
             "etfs",
             "errors",
+            "freshness",
         )
     }
     history = payload.get("history")
@@ -1107,6 +1157,7 @@ def build_outputs(
         },
         "etfs": reports,
         "errors": errors,
+        "freshness": _freshness(batch_date, errors, len(universe)),
     }
     snapshot_payload = {
         "generated_at": generated_at,
@@ -1175,6 +1226,13 @@ def main() -> int:
         )
         if payload["errors"]:
             print(f"沿用快照的抓取異常：{', '.join(sorted(payload['errors']))}")
+        freshness = payload.get("freshness") or {}
+        if freshness.get("stale"):
+            print(
+                f"[WARN] 資料停留在 {payload['batch_date']}"
+                f"（落後 {freshness.get('lag_trading_days')} 個工作日），"
+                "來源可能未更新，前端將顯示 stale 警告"
+            )
         print(
             "已更新經理人雷達"
             if payload_changed or snapshot_changed

@@ -285,12 +285,19 @@ def fetch_twse_quotes(day: str):
 
 
 def fetch_twse_daytrade_stat(day: str):
-    """TWTB4U 當日沖銷交易統計（加分資訊）。回傳 {code: 當沖成交股數}；失敗回 {}。"""
+    """TWTB4U 當日沖銷交易統計（加分資訊）。
+
+    回傳 {code: 當沖成交股數}；抓取失敗/日期不符回 None（與「查無」區分）。
+    """
     try:
         for url_tpl in TWSE_TWTB4U_URLS:
             payload = _twse_get_json(url_tpl.format(d=day), TWSE_MI_REFERER)
             time.sleep(REQUEST_GAP)
             if not payload or payload.get("stat") != "OK":
+                continue
+            payload_date = str(payload.get("date") or "").replace("/", "").replace("-", "")
+            if payload_date and payload_date != day:
+                log(f"  TWSE 當沖統計日期不符：{payload_date} != {day}，略過")
                 continue
             tables = payload.get("tables") or []
             for t in tables:
@@ -316,7 +323,7 @@ def fetch_twse_daytrade_stat(day: str):
                     return out
     except Exception as e:  # noqa: BLE001 — 加分資訊，任何失敗都不阻斷
         log(f"  TWSE 當沖統計略過: {e}")
-    return {}
+    return None
 
 
 # --------------------------------------------------------------------------
@@ -560,7 +567,7 @@ def daily_amplitude(item: dict, prev_close) -> float | None:
     return (item["high"] - item["low"]) / base * 100.0
 
 
-def scan(out_dir: str, industry: dict, dt_stat: dict) -> dict | None:
+def scan(out_dir: str, industry: dict, dt_stat, dt_fallback: dict | None = None) -> dict | None:
     days = list_snapshot_days(out_dir)
     if not days:
         log("沒有任何快照，無法掃描")
@@ -599,9 +606,30 @@ def scan(out_dir: str, industry: dict, dt_stat: dict) -> dict | None:
         vol5 = statistics.mean(prior_vols) if len(prior_vols) >= 3 else None
         vol_ratio = round(today["volume"] / vol5, 2) if vol5 and vol5 > 0 else None
 
-        dt_vol = dt_stat.get(code)
-        dt_ratio = (round(dt_vol / today["volume"] * 100.0, 1)
-                    if dt_vol and today["volume"] > 0 else None)
+        # dt_status 區分：ok / zero（官方為0）/ not_found（上市查無）/
+        # no_official_stat（上櫃無官方當沖統計）/ fetch_failed / anomaly
+        dt_ratio = None
+        if today["market"] != "上市":
+            dt_status = "no_official_stat"
+        elif dt_stat is None:
+            preserved = (dt_fallback or {}).get(code)
+            if preserved and preserved.get("dt_ratio") is not None:
+                dt_ratio = preserved["dt_ratio"]
+                dt_status = preserved.get("dt_status") or "ok"
+            else:
+                dt_status = "fetch_failed"
+        elif code not in dt_stat:
+            dt_status = "not_found"
+        else:
+            dt_vol = dt_stat[code]
+            if dt_vol is None or dt_vol < 0 or dt_vol > today["volume"]:
+                dt_status = "anomaly"
+            elif dt_vol == 0:
+                dt_status = "zero"
+                dt_ratio = 0.0
+            else:
+                dt_status = "ok"
+                dt_ratio = round(dt_vol / today["volume"] * 100.0, 1)
 
         universe.append({
             "code": code,
@@ -620,6 +648,7 @@ def scan(out_dir: str, industry: dict, dt_stat: dict) -> dict | None:
             "amp_days": len(amps),
             "vol_ratio": vol_ratio,
             "dt_ratio": dt_ratio,
+            "dt_status": dt_status,
             "closes": [round(it["close"], 2) for day, it in series[-SPARK_DAYS:]],
         })
 
@@ -712,8 +741,10 @@ def scan(out_dir: str, industry: dict, dt_stat: dict) -> dict | None:
         results.append(s2)
 
     results.sort(key=lambda x: (-x["passed"], -x["score"], -x["turnover"]))
-    results = results[:OUTPUT_MAX_STOCKS]
+    # counts 必須在截斷前計算，否則 pass2 會被擠出名單而誤報為 0。
     n3 = sum(1 for r in results if r["passed"] == 3)
+    n2 = sum(1 for r in results if r["passed"] == 2)
+    results = results[:OUTPUT_MAX_STOCKS]
 
     out = {
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -733,13 +764,14 @@ def scan(out_dir: str, industry: dict, dt_stat: dict) -> dict | None:
         "counts": {
             "universe": len(universe),
             "pass3": n3,
-            "pass2": len(results) - n3,
+            "pass2": n2,
+            "shown": len(results),
         },
         "sectors": sector_rows,
         "stocks": results,
     }
-    log(f"名單：三條件全中 {n3} 檔、兩條件觀察 {len(results) - n3} 檔"
-        f"（universe {len(universe)}）")
+    log(f"名單：三條件全中 {n3} 檔、兩條件觀察 {n2} 檔、"
+        f"顯示 {len(results)} 檔（universe {len(universe)}）")
     return out
 
 
@@ -761,7 +793,8 @@ def main() -> int:
     os.makedirs(os.path.join(out_dir, "daily"), exist_ok=True)
 
     industry = {}
-    dt_stat = {}
+    dt_stat = None
+    dt_fallback = {}
 
     if not args.rebuild_only:
         today = datetime.now(TPE).date()
@@ -787,8 +820,23 @@ def main() -> int:
         if os.path.exists(path):
             with open(path, encoding="utf-8") as f:
                 industry = json.load(f).get("map", {})
+        # rebuild-only 不連網：保留既有 day-trading.json 的 dt_ratio，
+        # 不得把已抓到的當沖率洗成 null。
+        existing_path = os.path.join(out_dir, "day-trading.json")
+        if os.path.exists(existing_path):
+            try:
+                with open(existing_path, encoding="utf-8") as f:
+                    existing = json.load(f)
+                for stock in existing.get("stocks", []):
+                    if stock.get("dt_ratio") is not None:
+                        dt_fallback[stock["code"]] = {
+                            "dt_ratio": stock["dt_ratio"],
+                            "dt_status": stock.get("dt_status") or "ok",
+                        }
+            except (OSError, ValueError) as e:
+                log(f"  讀取既有 day-trading.json 失敗，dt_ratio 無法保留: {e}")
 
-    result = scan(out_dir, industry, dt_stat)
+    result = scan(out_dir, industry, dt_stat, dt_fallback)
     if result is None:
         log("掃描無結果，不更新 day-trading.json")
         return 1
