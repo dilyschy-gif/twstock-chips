@@ -54,9 +54,12 @@ def _atomic_write_json(path, obj, newline=False, **dump_kwargs):
     os.replace(tmp_path, path)
 
 
+# 本腳本只讀 Sheet 匯出 JSON，不寫入任何分頁，使用唯讀 scope 即可；
+# 即使憑證外洩，也無法用這組授權改寫試算表。寫入型腳本（fetch_*、
+# main_stock_scanner）各自定義自己的 SCOPES，不共用此處。
 SCOPES = [
-    "https://www.googleapis.com/auth/spreadsheets",
-    "https://www.googleapis.com/auth/drive",
+    "https://www.googleapis.com/auth/spreadsheets.readonly",
+    "https://www.googleapis.com/auth/drive.readonly",
 ]
 
 SHEET_ID = os.environ.get("GOOGLE_SHEET_ID", "")
@@ -433,7 +436,10 @@ def build_signal_performance(sh) -> Dict:
         ws = sh.worksheet(SIGNAL_HISTORY_SHEET)
         values = ws.get_all_values()
     except Exception as exc:
-        result["note"] = f"讀不到訊號歷史分頁（{exc}），尚無績效樣本"
+        # note 會進公開 data.json，只放錯誤類別，不放 raw exception
+        # （可能含試算表 ID、路徑或憑證相關訊息）；完整例外只印 log。
+        print(f"[WARN] 讀不到訊號歷史分頁：{exc}")
+        result["note"] = f"讀不到訊號歷史分頁（{type(exc).__name__}），尚無績效樣本"
         return result
     if len(values) < 2:
         result["note"] = "訊號歷史尚無資料列"
@@ -515,7 +521,8 @@ def export_data_json():
         "generated_at_taipei": generated_at_taipei,
         "data_date": data_date,
         "source": "Google Sheet",
-        "sheet_id": SHEET_ID,
+        # 不匯出 sheet_id：data.json 是公開檔案，試算表 ID 不應外洩；
+        # 前端未讀取此欄位（2026-12-25 查證 JS/HTML 無引用）。
         "sheet_tab": main_tab,
         "contrarian_sheet_tab": contrarian_tab,
         "v_reversal_sheet_tab": v_reversal_tab,
