@@ -30,6 +30,7 @@ data_date 從哪來：
 
 import datetime
 import glob
+import math
 import json
 import os
 import re
@@ -95,9 +96,12 @@ def safe_text(value) -> str:
 def parse_num(value) -> float:
     try:
         text = safe_text(value).replace(",", "").replace("%", "")
-        return float(text) if text else 0.0
+        number = float(text) if text else 0.0
     except (TypeError, ValueError):
         return 0.0
+    # "NaN"/"Infinity" 可被 float() 解析，但寫入 JSON 會產生非法數值，
+    # 前端 JSON.parse 直接失敗；一律視為 0。
+    return number if math.isfinite(number) else 0.0
 
 
 def parse_any_date(value) -> str:
@@ -300,7 +304,11 @@ def row_to_stock(row: List[str], col: Dict[str, int], mode: str, defaults: Optio
         "market_light": market_light,
         # 逐檔資料日：讓前端可以標出「這一檔的籌碼掛的是舊日期」，
         # 對應 README 檢驗流程第 4 步「新鮮度」。
-        "data_date": row_data_date(row, col, mode) or parse_any_date(defaults.get("掃描時間", "")),
+        # 解析不到就留空明示未知；不要用「掃描時間」冒充資料日
+        # （週六重跑掃描會把週五的盤標成週六）。meta 若有明示
+        # 「資料日期」才沿用。
+        "data_date": row_data_date(row, col, mode)
+        or parse_any_date(defaults.get("資料日期", "")),
         "is_stale": False,  # read_sheet_rows 依該分頁最新資料日回填
         "target_reached": bool(
             parse_num(get_cell(row, col, "n_target")) > 0
@@ -394,13 +402,23 @@ SIGNAL_HISTORY_SHEET = os.environ.get("SIGNAL_HISTORY_SHEET", "訊號歷史")
 FOREIGN_DAILY_GLOB = os.environ.get(
     "FOREIGN_DAILY_GLOB", "public/data/foreign-chips/daily/*.json"
 )
+# 外資日檔只有上市（TWT38U）；上櫃訊號的未來報酬要用當沖雷達快照的
+# 收盤價（上市+上櫃，保留最近 50 個交易日），否則上櫃訊號被靜默丟棄。
+DAY_TRADING_DAILY_GLOB = os.environ.get(
+    "DAY_TRADING_DAILY_GLOB", "public/data/day-trading/daily/*.json"
+)
 PERF_HORIZONS = (5, 10, 20)
 
 
 def load_close_series() -> Tuple[List[str], Dict[str, Dict[str, float]]]:
-    """回傳 (交易日清單 YYYY-MM-DD, {日期: {代號: 收盤價}})。"""
+    """回傳 (交易日清單 YYYY-MM-DD, {日期: {代號: 收盤價}})。
+
+    合併兩個來源：外資籌碼日檔（上市，歷史較長）＋當沖雷達快照
+    （上市+上櫃，近 50 日）。同日同代號以先讀到的為準，後者只補缺。
+    """
     series: Dict[str, Dict[str, float]] = {}
-    for path in sorted(glob.glob(FOREIGN_DAILY_GLOB)):
+    for path in sorted(glob.glob(FOREIGN_DAILY_GLOB)) + \
+            sorted(glob.glob(DAY_TRADING_DAILY_GLOB)):
         try:
             with open(path, encoding="utf-8") as f:
                 payload = json.load(f)
@@ -420,7 +438,9 @@ def load_close_series() -> Tuple[List[str], Dict[str, Dict[str, float]]]:
             if code and close > 0:
                 closes[code] = close
         if closes:
-            series[date] = closes
+            merged = series.setdefault(date, {})
+            for code, close in closes.items():
+                merged.setdefault(code, close)
     return sorted(series.keys()), series
 
 
@@ -465,6 +485,7 @@ def build_signal_performance(sh) -> Dict:
         seen.add((date, code))
         signals.append({
             "date": date, "code": code, "name": cell(row, "名稱"),
+            "market": cell(row, "市場"),
             "close": close, "score": parse_num(cell(row, "compositeScore")),
             "badges": cell(row, "badges"),
         })
@@ -489,10 +510,24 @@ def build_signal_performance(sh) -> Dict:
             "avg_return_pct": round(statistics.mean(returns), 2) if returns else None,
             "median_return_pct": round(statistics.median(returns), 2) if returns else None,
         }
+    # 覆蓋範圍明示：收盤價來源上市=外資日檔、上櫃=當沖快照（近50日），
+    # 查無收盤序列的訊號不進勝率計算，數量要看得見、不能靜默丟棄。
+    covered_codes = set()
+    for closes in closes_by_date.values():
+        covered_codes.update(closes.keys())
+    uncovered = [s for s in signals if s["code"] not in covered_codes]
+    result["coverage"] = {
+        "close_sources": "上市：外資籌碼日檔；上櫃：當沖雷達快照（近50個交易日）",
+        "signals_total": len(signals),
+        "signals_without_close_series": len(uncovered),
+    }
     if not trade_dates:
-        result["note"] = "找不到外資籌碼日檔，無法計算未來報酬（僅記錄訊號）"
+        result["note"] = "找不到收盤價日檔，無法計算未來報酬（僅記錄訊號）"
     elif not any(h["n"] for h in result["horizons"].values()):
         result["note"] = "訊號尚未到期或日檔涵蓋不足，勝率待樣本累積"
+    if uncovered:
+        extra = f"另有 {len(uncovered)} 筆訊號查無收盤價序列，未計入勝率"
+        result["note"] = f"{result['note']}；{extra}" if result["note"] else extra
     return result
 
 

@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import math
 import os
 import json
 import time
@@ -46,9 +47,10 @@ def debug_list_worksheets(sh):
 def parse_num(v):
     try:
         s = str(v).replace(",", "").replace("%", "").strip()
-        return float(s) if s else 0
+        number = float(s) if s else 0
     except (ValueError, TypeError):
         return 0
+    return number if math.isfinite(number) else 0
 
 
 def safe_text(v):
@@ -87,10 +89,12 @@ def fetch_market_index_change():
         data = r.json()
         result = data["chart"]["result"][0]
         closes = result["indicators"]["quote"][0]["close"]
-        valid_closes = [c for c in closes if c is not None]
+        valid_closes = [c for c in closes
+                        if c is not None and math.isfinite(c)]
 
-        if len(valid_closes) < 2:
-            return 0, 0, 0
+        if len(valid_closes) < 2 or not valid_closes[-2]:
+            print("[WARN] 加權指數資料不足或前收為 0，燈號將標示未知")
+            return None, None, None
 
         current = valid_closes[-1]
         previous = valid_closes[-2]
@@ -98,8 +102,9 @@ def fetch_market_index_change():
         change_points = current - previous
         return round(change_pct, 2), round(change_points, 2), round(current, 2)
     except Exception as e:
+        # 抓取失敗回 None 明示未知，不要回 0 假裝平盤（會被判成平燈）
         print(f"[WARN] 無法取得加權指數: {e}")
-        return 0, 0, 0
+        return None, None, None
 
 
 def fetch_market_index_ma20():
@@ -112,24 +117,27 @@ def fetch_market_index_ma20():
         r.raise_for_status()
         data = r.json()
         closes = data["chart"]["result"][0]["indicators"]["quote"][0]["close"]
-        valid = [c for c in closes if c is not None]
+        valid = [c for c in closes if c is not None and math.isfinite(c)]
 
         if not valid:
-            return 0
+            return None
         if len(valid) >= 20:
             return round(sum(valid[-20:]) / 20, 2)
         return round(sum(valid) / len(valid), 2)
     except Exception as e:
         print(f"[WARN] 無法取得 MA20: {e}")
-        return 0
+        return None
 
 
 def determine_market_light(change_pct, current_price, ma20):
+    # 大盤資料抓取失敗時明示未知（門檻沿用平燈 50），不要靜默假裝平燈
+    if change_pct is None or current_price is None:
+        return "未知（大盤資料抓取失敗）", 50
     if change_pct <= -3:
         return "紅燈", 70
     elif change_pct <= -1.5:
         return "黃燈", 50
-    elif current_price > ma20 and change_pct > 0:
+    elif ma20 is not None and current_price > ma20 and change_pct > 0:
         return "綠燈", 40
     else:
         return "平燈", 50
@@ -306,7 +314,8 @@ def rows_to_scan_results(rows, col_map):
             if code_idx is None or code_idx >= len(row):
                 continue
 
-            code = safe_text(row[code_idx]).replace(".TW", "").replace(".TWO", "")
+            # 先剝 .TWO 再剝 .TW；順序反了 8069.TWO 會變成 8069O
+            code = safe_text(row[code_idx]).upper().removesuffix(".TWO").removesuffix(".TW")
             if not code:
                 continue
 
@@ -349,16 +358,18 @@ def fetch_stock_daily_change(code, market="上市"):
         closes = result["indicators"]["quote"][0]["close"]
         volumes = result["indicators"]["quote"][0]["volume"]
 
-        valid_closes = [c for c in closes if c is not None]
-        valid_volumes = [v for v in volumes if v is not None]
+        # close/volume 成對過濾：分開過濾會在 volume 為 None 的日子
+        # 讓量與價日期錯位（拿前一天的量當今天的量）
+        pairs = [(c, v) for c, v in zip(closes, volumes)
+                 if c is not None and math.isfinite(c)]
 
-        if len(valid_closes) < 2:
+        if len(pairs) < 2 or not pairs[-2][0]:
             return None
 
-        current = valid_closes[-1]
-        previous = valid_closes[-2]
+        current = pairs[-1][0]
+        previous = pairs[-2][0]
         change_pct = ((current - previous) / previous) * 100
-        volume = valid_volumes[-1] if valid_volumes else 0
+        volume = pairs[-1][1] if pairs[-1][1] is not None else 0
 
         return {
             "price": round(current, 2),
@@ -463,7 +474,7 @@ def write_results(gc, formal_list, watch_list, light, change_pct, change_pts, th
     meta = [
         f"掃描時間：{now}",
         f"大盤燈號：{light}",
-        f"漲跌幅：{change_pct}%（{change_pts}點）",
+        f"漲跌幅：{change_pct}%（{change_pts}點）" if not str(light).startswith("未知") else "漲跌幅：未知",
         f"正式門檻：{threshold}",
         f"觀察門檻：{OBSERVE_THRESHOLD}",
         f"正式：{len(formal_list)} 檔",
@@ -514,6 +525,10 @@ def run_contrarian_scan():
     change_pct, change_pts, current_price = fetch_market_index_change()
     ma20 = fetch_market_index_ma20()
     light, threshold = determine_market_light(change_pct, current_price, ma20)
+    if change_pct is None:
+        # 相對強度評分暫以 0 計，但燈號/meta 明示未知，不假裝平盤
+        change_pct = 0
+        change_pts = 0
 
     print("\n大盤狀態：")
     print(f" 加權指數：{current_price}")

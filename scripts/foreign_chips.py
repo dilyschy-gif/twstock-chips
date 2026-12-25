@@ -39,6 +39,7 @@ import argparse
 import csv
 import io
 import json
+import math
 import os
 import re
 import sys
@@ -64,6 +65,26 @@ def _atomic_write_json(path, obj, newline=False, **dump_kwargs):
         if newline:
             f.write("\n")
     os.replace(tmp_path, path)
+
+
+def _write_json_if_changed(path, obj, volatile_keys=(), **dump_kwargs) -> bool:
+    """內容（排除 generated_at 等易變欄位）與既有檔案相同就不重寫。
+
+    避免無新交易日時只因時間戳改變就產生 churn commit；
+    有新資料時照常寫入，generated_at 也照常更新。回傳是否寫入。
+    """
+    if os.path.exists(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                existing = json.load(f)
+            strip = lambda d: {k: v for k, v in d.items()
+                               if k not in volatile_keys}
+            if isinstance(existing, dict) and strip(existing) == strip(obj):
+                return False
+        except (OSError, ValueError):
+            pass
+    _atomic_write_json(path, obj, **dump_kwargs)
+    return True
 
 
 # 證交所端點。舊路徑目前仍可用且較穩定，rwd 路徑作為備援。
@@ -133,9 +154,10 @@ def to_float(v: str):
     if s in ("", "-", "--", "N/A"):
         return None
     try:
-        return float(s)
+        number = float(s)
     except ValueError:
         return None
+    return number if math.isfinite(number) else None
 
 
 def classify_code(code: str) -> str:
@@ -167,15 +189,41 @@ def roc_to_iso(s: str):
     return f"{y:04d}{mo:02d}{d:02d}"
 
 
+_twse_session = None
+
+
+def _get_twse_session():
+    """帶 cookie 的 session 並先預熱：TWSE WAF 對裸 requests 會回 307/403。
+
+    與 scripts/day_trading.py 同一做法；預熱失敗不阻斷，繼續嘗試。
+    """
+    global _twse_session
+    if _twse_session is None:
+        s = requests.Session()
+        s.headers.update(HEADERS)
+        try:
+            s.get("https://www.twse.com.tw/zh/trading/foreign/twt38u.html",
+                  timeout=TIMEOUT)
+        except requests.RequestException as e:
+            log(f"  TWSE session 預熱失敗（繼續嘗試）: {e}")
+        _twse_session = s
+    return _twse_session
+
+
 def fetch(url: str) -> requests.Response | None:
+    global _twse_session
     for attempt in range(1, MAX_RETRY + 1):
         try:
-            r = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
+            r = _get_twse_session().get(url, timeout=TIMEOUT,
+                                         allow_redirects=False)
             if r.status_code == 200:
                 return r
             log(f"  HTTP {r.status_code} (第 {attempt} 次) {url[:90]}")
+            if r.status_code in (307, 403, 429):
+                _twse_session = None  # 被 WAF 打發，重建 session 再試
         except requests.RequestException as e:
             log(f"  連線失敗 (第 {attempt} 次): {e}")
+            _twse_session = None
         time.sleep(REQUEST_GAP * attempt)
     return None
 
@@ -355,8 +403,9 @@ def fetch_mi_index(day: str):
                         diff = -abs(diff)
                     elif "+" in sign:
                         diff = abs(diff)
-                    else:
-                        diff = 0.0
+                    elif diff != 0:
+                        # X＝除權息等不比價符號，漲跌未知，不要假裝 0
+                        diff = None
                 out[code] = {
                     "volume": to_int(row[i_vol]),
                     "close": close,
@@ -485,6 +534,7 @@ def build_summary(out_dir: str, window: int = SUMMARY_WINDOW) -> dict:
                 "vol": [None] * n,
                 "close": None,
                 "diff": None,
+                "close_idx": None,
             })
             slot["name"] = it["name"]
             slot["net"][i] = it["net"]
@@ -494,6 +544,7 @@ def build_summary(out_dir: str, window: int = SUMMARY_WINDOW) -> dict:
             if it.get("close") is not None:
                 slot["close"] = it["close"]
                 slot["diff"] = it.get("diff")
+                slot["close_idx"] = i
 
     def lots(shares):
         return int(round(shares / 1000))
@@ -507,18 +558,23 @@ def build_summary(out_dir: str, window: int = SUMMARY_WINDOW) -> dict:
         def tail_sum(k):
             return lots(sum(s["net"][-k:])) if n >= 1 else 0
 
+        # 收盤價只在來自最新一日時才可用：MI_INDEX 失敗或該股最新日缺行情時，
+        # 沿用舊價（最舊可達 59 個交易日前）算金額/顯示現價都會誤導，改留空。
+        fresh_close = s["close"] if s["close_idx"] == n - 1 else None
         amt = None
-        if s["close"] is not None:
-            amt = round(last_shares * s["close"] / 1e8, 2)   # 億元
+        if fresh_close is not None:
+            amt = round(last_shares * fresh_close / 1e8, 2)   # 億元
 
         vr = None
         if vol_last:
             vr = round(abs(last_shares) / vol_last * 100, 1)
 
         dealer_share = None
-        tot = abs(s["net"][-1])
-        if tot:
-            dealer_share = round(abs(s["net_dl"][-1]) / tot * 100, 1)
+        # 分母用毛額 |不含自營|+|自營|：兩者反向近乎抵銷時，
+        # 用 |合計| 當分母會讓佔比溢出 >100%，失去意義。
+        gross = abs(s["net_ex"][-1]) + abs(s["net_dl"][-1])
+        if gross:
+            dealer_share = round(abs(s["net_dl"][-1]) / gross * 100, 1)
 
         items.append({
             "c": c,
@@ -534,8 +590,8 @@ def build_summary(out_dir: str, window: int = SUMMARY_WINDOW) -> dict:
             "st": streak_of(s["net"]),
             "vr": vr,
             "ds": dealer_share,
-            "px": s["close"],
-            "chg": s["diff"],
+            "px": fresh_close,
+            "chg": s["diff"] if fresh_close is not None else None,
             "vol": lots(vol_last) if vol_last else None,
         })
 
@@ -604,7 +660,9 @@ def main() -> int:
     log("重建 summary…")
     summary = build_summary(out_dir, args.window)
     path = os.path.join(out_dir, "summary.json")
-    _atomic_write_json(path, summary, ensure_ascii=False, separators=(",", ":"))
+    if not _write_json_if_changed(path, summary, ("generated_at",),
+                                  ensure_ascii=False, separators=(",", ":")):
+        log("summary 內容未變（無新交易日），不重寫、不更新 generated_at")
     size_kb = os.path.getsize(path) / 1024
     log(f"summary.json 完成：{summary['count']} 檔 / "
         f"{len(summary['dates'])} 個交易日 / {size_kb:.0f} KB "

@@ -199,7 +199,8 @@ def normalize_code(value) -> str:
     if not text:
         return ""
 
-    text = text.upper().replace(".TW", "").replace(".TWO", "")
+    # 先剝 .TWO 再剝 .TW；順序反了 8069.TWO 會變成 8069O
+    text = text.upper().strip().removesuffix(".TWO").removesuffix(".TW")
     text = text.replace("'", "").replace("\u200b", "").replace("\ufeff", "").strip()
 
     # Google Sheets sometimes returns a code-looking cell as 2330.0.

@@ -11,6 +11,7 @@
 這個模組只處理純資料計算，方便在沒有 Google Sheet 憑證時單獨測試。
 """
 
+import math
 from typing import Dict, List, Optional
 
 
@@ -21,9 +22,11 @@ LEFT_ARM_MIN_DROP = 0.10
 
 def _number(value, default: float = 0.0) -> float:
     try:
-        return float(value)
+        number = float(value)
     except (TypeError, ValueError):
         return default
+    # NaN/Infinity 會污染均線/RSI 計算且不是合法 JSON 數值，一律視為無效
+    return number if math.isfinite(number) else default
 
 
 def sanitize_history(history: List[Dict]) -> List[Dict]:
@@ -48,7 +51,14 @@ def sanitize_history(history: List[Dict]) -> List[Dict]:
             "volume": volume,
         })
     rows.sort(key=lambda row: row["date"])
-    return rows
+    # 同日期重複列（補抓/重跑造成）只保留最後一筆，避免均線與天數計算重複計入
+    deduped = []
+    for row in rows:
+        if deduped and row["date"] and deduped[-1]["date"] == row["date"]:
+            deduped[-1] = row
+        else:
+            deduped.append(row)
+    return deduped
 
 
 def simple_ma(values: List[float], period: int) -> float:

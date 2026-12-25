@@ -25,7 +25,7 @@ US_WATCHLIST = [
     {"ticker": "MSFT", "name": "微軟",       "industries": "軟體工業/資訊服務業/雲端/軟體/資安"},
     {"ticker": "AAPL", "name": "蘋果",       "industries": "光電業/電子零組件業/手機/消費電子/組裝/鏡頭/面板"},
     {"ticker": "TSLA", "name": "特斯拉",     "industries": "電機機械/汽車工業/電動車/電池/充電樁/車用電子/馬達"},
-    {"ticker": "SPCX", "name": "SpaceX",     "industries": "衛星通訊/低軌衛星/航太", "is_new": True},
+    {"ticker": "SPCX", "name": "SPAC ETF（非 SpaceX）", "industries": "SPAC/特殊目的收購", "is_new": True},  # SPCX 是 SPAC ETF，SpaceX 未上市，勿誤標
 ]
 
 # ══════════ 連接 Google Sheets ══════════

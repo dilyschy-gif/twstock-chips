@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import statistics
@@ -72,6 +73,26 @@ def _atomic_write_json(path, obj, newline=False, **dump_kwargs):
         if newline:
             f.write("\n")
     os.replace(tmp_path, path)
+
+
+def _write_json_if_changed(path, obj, volatile_keys=(), **dump_kwargs) -> bool:
+    """內容（排除 generated_at 等易變欄位）與既有檔案相同就不重寫。
+
+    避免無新交易日時只因時間戳改變就產生 churn commit；
+    有新資料時照常寫入，generated_at 也照常更新。回傳是否寫入。
+    """
+    if os.path.exists(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                existing = json.load(f)
+            strip = lambda d: {k: v for k, v in d.items()
+                               if k not in volatile_keys}
+            if isinstance(existing, dict) and strip(existing) == strip(obj):
+                return False
+        except (OSError, ValueError):
+            pass
+    _atomic_write_json(path, obj, **dump_kwargs)
+    return True
 
 
 # ── 三大條件門檻（前端另可再收緊，這裡是入庫門檻）──
@@ -160,6 +181,8 @@ def to_float(v):
     try:
         n = float(s)
     except ValueError:
+        return None
+    if not math.isfinite(n):
         return None
     return -n if neg else n
 
@@ -279,8 +302,10 @@ def fetch_twse_quotes(day: str):
                         diff = -abs(diff)
                     elif "+" in sign:
                         diff = abs(diff)
-                    else:
-                        diff = 0.0
+                    elif diff != 0:
+                        # X＝除權息等不比價符號，漲跌未知，不要假裝 0
+                        # （prev 會跟著留空，change_pct 改用前一快照收盤）
+                        diff = None
                 prev = round(close - diff, 4) if diff is not None else None
                 out[code] = {
                     "name": clean_cell(row[i_name]) if i_name is not None else code,
@@ -425,9 +450,8 @@ def fetch_tpex_quotes(day: str):
             if out:
                 log(f"  TPEX：取得 {len(out)} 檔")
                 return out
-        log("  TPEX 回應無可解析的表格（可能休市）")
-        # JSON 拿到了但沒有資料 → 不再嘗試其他日期格式
-        return None
+        log("  TPEX 回應無可解析的表格，嘗試下一種日期格式/方法")
+        # 不要提早 return：西元年格式無資料時，民國年格式可能有資料
     return None
 
 
@@ -851,7 +875,10 @@ def main() -> int:
         return 1
 
     out_path = os.path.join(out_dir, "day-trading.json")
-    _atomic_write_json(out_path, result, ensure_ascii=False, separators=(",", ":"))
+    if not _write_json_if_changed(
+            out_path, result, ("generated_at", "generated_at_taipei"),
+            ensure_ascii=False, separators=(",", ":")):
+        log("day-trading.json 內容未變（無新交易日），不重寫、不更新 generated_at")
     log(f"✅ 已寫入 {out_path}"
         f"（{result['data_date']}／{len(result['stocks'])} 檔）")
     return 0
