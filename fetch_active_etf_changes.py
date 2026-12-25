@@ -6,6 +6,7 @@ from __future__ import annotations
 import concurrent.futures
 import gzip
 import json
+import os
 import statistics
 import sys
 import time
@@ -1235,6 +1236,22 @@ def build_outputs(
     return payload, snapshot_payload
 
 
+
+def _atomic_write_json(path: Path, obj: Any, gzip_compress: bool = False) -> None:
+    """先寫同目錄 temp 檔再 os.replace 原子替換，中斷不留半截檔案。"""
+    tmp_path = path.with_name(path.name + ".tmp")
+    if gzip_compress:
+        with gzip.open(tmp_path, "wt", encoding="utf-8", compresslevel=9) as stream:
+            json.dump(obj, stream, ensure_ascii=False, separators=(",", ":"))
+            stream.write("\n")
+    else:
+        tmp_path.write_text(
+            json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n",
+            encoding="utf-8",
+        )
+    os.replace(tmp_path, path)
+
+
 def write_outputs(
     payload: dict[str, Any],
     snapshots: dict[str, Any],
@@ -1259,14 +1276,9 @@ def write_outputs(
     if payload_changed or payload_needs_compaction:
         if not isinstance(payload.get("history"), list):
             payload = merge_history(payload, existing_payload)
-        output_path.write_text(
-            json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n",
-            encoding="utf-8",
-        )
+        _atomic_write_json(output_path, payload)
     if snapshot_changed:
-        with gzip.open(snapshot_path, "wt", encoding="utf-8", compresslevel=9) as stream:
-            json.dump(snapshots, stream, ensure_ascii=False, separators=(",", ":"))
-            stream.write("\n")
+        _atomic_write_json(snapshot_path, snapshots, gzip_compress=True)
     return payload_changed or payload_needs_compaction, snapshot_changed
 
 

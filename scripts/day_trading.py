@@ -63,6 +63,17 @@ TPE = timezone(timedelta(hours=8))
 
 DEFAULT_OUT = "public/data/day-trading"
 
+
+def _atomic_write_json(path, obj, newline=False, **dump_kwargs):
+    """先寫同目錄 temp 檔再 os.replace 原子替換，中斷不留半截 JSON。"""
+    tmp_path = f"{path}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(obj, f, **dump_kwargs)
+        if newline:
+            f.write("\n")
+    os.replace(tmp_path, path)
+
+
 # ── 三大條件門檻（前端另可再收緊，這裡是入庫門檻）──
 VOL_MIN_LOTS = 1000          # 條件一：日成交量（張）
 TURNOVER_MIN = 50_000_000    # 條件一：或日成交金額（元）
@@ -467,9 +478,8 @@ def fetch_industry_map(out_dir: str) -> dict:
 
     if len(mapping) >= 1200:
         os.makedirs(out_dir, exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump({"updated": datetime.now(TPE).isoformat(timespec="seconds"),
-                       "map": mapping}, f, ensure_ascii=False)
+        _atomic_write_json(path, {"updated": datetime.now(TPE).isoformat(timespec="seconds"),
+                                  "map": mapping}, ensure_ascii=False)
         return mapping
 
     # 抓不全 → 沿用舊檔
@@ -518,8 +528,7 @@ def collect_day(out_dir: str, day: str, force: bool = False) -> str:
         "count": len(items),
         "items": items,
     }
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(snap, f, ensure_ascii=False, separators=(",", ":"))
+    _atomic_write_json(path, snap, ensure_ascii=False, separators=(",", ":"))
     log(f"  ✅ {day} 寫入 {len(items)} 檔（上市 {len(twse)}／上櫃 {len(tpex)}）")
     return "ok"
 
@@ -842,8 +851,7 @@ def main() -> int:
         return 1
 
     out_path = os.path.join(out_dir, "day-trading.json")
-    with open(out_path, "w", encoding="utf-8") as f:
-        json.dump(result, f, ensure_ascii=False, separators=(",", ":"))
+    _atomic_write_json(out_path, result, ensure_ascii=False, separators=(",", ":"))
     log(f"✅ 已寫入 {out_path}"
         f"（{result['data_date']}／{len(result['stocks'])} 檔）")
     return 0

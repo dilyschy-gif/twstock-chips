@@ -43,6 +43,17 @@ except ModuleNotFoundError:  # 允許純轉換測試在未安裝 Google 套件�
     gspread = None
     Credentials = None
 
+
+def _atomic_write_json(path, obj, newline=False, **dump_kwargs):
+    """先寫同目錄 temp 檔再 os.replace 原子替換，中斷不留半截 JSON。"""
+    tmp_path = f"{path}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(obj, f, **dump_kwargs)
+        if newline:
+            f.write("\n")
+    os.replace(tmp_path, path)
+
+
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
     "https://www.googleapis.com/auth/drive",
@@ -538,9 +549,7 @@ def export_data_json():
         },
     }
 
-    with open(OUTPUT_PATH, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
-        f.write("\n")
+    _atomic_write_json(OUTPUT_PATH, payload, newline=True, ensure_ascii=False, indent=2)
 
     print(f"Exported {len(main_stocks)} main stocks to {OUTPUT_PATH}")
     print(f"資料日 data_date：{data_date or '（未解析到，前端會顯示未知）'}")

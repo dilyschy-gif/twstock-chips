@@ -853,6 +853,31 @@ def build_v_output_row(stock: Dict, result: Dict) -> List:
     ]
 
 
+def _col_letter(n: int) -> str:
+    letters = ""
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        letters = chr(65 + rem) + letters
+    return letters
+
+
+def _overwrite_values(ws, values: List[List]):
+    """先寫新資料、成功後才清殘列/殘欄，取代 clear() 先於 update()。
+
+    update 失敗時舊資料還在，不會整張表被清空；殘留的舊列與舊欄
+    在寫入成功後用 batch_clear 清掉。
+    """
+    width = max((len(row) for row in values), default=0)
+    ws.update(range_name="A1", values=values)
+    clears = []
+    if ws.row_count > len(values):
+        clears.append(f"A{len(values) + 1}:{_col_letter(ws.col_count)}{ws.row_count}")
+    if width and ws.col_count > width:
+        clears.append(f"{_col_letter(width + 1)}1:{_col_letter(ws.col_count)}{len(values)}")
+    if clears:
+        ws.batch_clear(clears)
+
+
 def write_table(sh, title: str, rows: List[List], headers: Optional[List[str]] = None):
     """清空並重寫一個分頁。寫入前先確保格線夠大。
 
@@ -876,17 +901,15 @@ def write_table(sh, title: str, rows: List[List], headers: Optional[List[str]] =
     if ws.col_count < len(table_headers):
         ws.add_cols(len(table_headers) - ws.col_count)
 
-    ws.clear()
     values = [table_headers] + rows
-    ws.update(range_name="A1", values=values)
+    _overwrite_values(ws, values)
     ws.freeze(rows=1)
 
 
 def write_progress(sh, status: str, start_index: int, passed_count: int):
     ws = worksheet_or_create(sh, SHEET_PROGRESS, rows=20, cols=5)
     now = datetime.datetime.now(TAIPEI_TZ).strftime("%Y/%m/%d %H:%M:%S")
-    ws.clear()
-    ws.update(range_name="A1", values=[
+    _overwrite_values(ws, [
         ["狀態", "起始索引", "已通過數", "最後更新"],
         [status, start_index, passed_count, now],
     ])
@@ -909,7 +932,17 @@ def resolve_data_date(chips: Dict[str, Dict]) -> str:
     keys = [key for key in keys if len(key) == 8 and key.isdigit()]
     if not keys:
         return datetime.datetime.now(TAIPEI_TZ).strftime("%Y-%m-%d")
-    newest = max(keys)
+    # 取眾數而非最大值：少數列日期異常（未來日/格式錯）時，max 會把
+    # 資料日推到不存在的交易日，讓 V 型日期防護全數 fail-close 變 0 檔。
+    counts: Dict[str, int] = {}
+    for key in keys:
+        counts[key] = counts.get(key, 0) + 1
+    newest = max(counts, key=lambda key: (counts[key], key))
+    if max(keys) != newest:
+        print(
+            f"[WARN] 籌碼日期有離群值：最大值 {max(keys)} 僅 {counts[max(keys)]} 檔，"
+            f"採眾數 {newest}（{counts[newest]} 檔）為資料日"
+        )
     return f"{newest[:4]}-{newest[4:6]}-{newest[6:8]}"
 
 
@@ -994,7 +1027,7 @@ def run_main_scan():
         print(f"[WARN] 無 {data_date} 加權指數漲跌，V型相對強弱 fail-closed")
     else:
         print(f"加權指數 {data_date} 漲跌：{market_change_pct:+.2f}%")
-    v_funnel: Dict[str, int] = {}
+    v_funnel: Dict = {}
     stocks = build_scan_universe(stocks, chips)
     stock_codes = {stock["code"] for stock in stocks}
     matched_chip_codes = stock_codes.intersection(set(chips.keys()))

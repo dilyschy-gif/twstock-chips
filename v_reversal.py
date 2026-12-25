@@ -408,20 +408,36 @@ def evaluate_v_reversal(
 
     相對強弱一律用觸發當日的大盤漲跌（market_change_by_date 依日期查，
     查不到就 fail-closed 不豁免），不得隔日追溯改寫。
-    expected_latest_date 給定時，最後一根 K 棒日期不符（未收盤/過期）
-    直接不判定，避免用未結算資料判 V1/VX。
+    expected_latest_date 給定時，只用該日（含）以前的 K 棒判定：
+    排程延遲拖到隔日開盤後，Yahoo 會多出一根未結算的隔日 K 棒，
+    直接截掉不用（不用未來資料、不事後改寫訊號）；截完最後一根仍
+    早於該日（Yahoo 落後）才 fail-closed 不判定，並在 funnel 記錄
+    兩邊日期樣本，讓 0 檔原因可見、不靜默。
     """
     rows = sanitize_history(history)
     chip = chip or {}
     if funnel is not None:
         funnel["evaluated"] = funnel.get("evaluated", 0) + 1
+    # 先截掉籌碼日之後的未結算 K 棒，再做長度/跳空檢查，
+    # 避免隔日盤中價的跳空誤觸 suspicious gap 全數 fail-close。
+    if expected_latest_date:
+        settled = [row for row in rows if row["date"] <= expected_latest_date]
+        if len(settled) < len(rows) and funnel is not None:
+            funnel["future_bars_truncated"] = (
+                funnel.get("future_bars_truncated", 0) + (len(rows) - len(settled))
+            )
+        rows = settled
+        if len(rows) < MIN_HISTORY_DAYS or rows[-1]["date"] != expected_latest_date:
+            if funnel is not None:
+                funnel["stale_or_unsettled_data"] = funnel.get("stale_or_unsettled_data", 0) + 1
+                funnel.setdefault(
+                    "stale_sample",
+                    f"最後K棒 {rows[-1]['date'] if rows else '無'} vs 籌碼日 {expected_latest_date}",
+                )
+            return None
     if len(rows) < MIN_HISTORY_DAYS or _has_suspicious_price_gap(rows):
         if funnel is not None:
             funnel["insufficient_or_gap"] = funnel.get("insufficient_or_gap", 0) + 1
-        return None
-    if expected_latest_date and rows[-1]["date"] != expected_latest_date:
-        if funnel is not None:
-            funnel["stale_or_unsettled_data"] = funnel.get("stale_or_unsettled_data", 0) + 1
         return None
 
     by_date = market_change_by_date or {}

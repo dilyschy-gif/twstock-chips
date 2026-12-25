@@ -55,6 +55,17 @@ TPE = timezone(timedelta(hours=8))
 
 DEFAULT_OUT = "public/data/foreign-chips"
 
+
+def _atomic_write_json(path, obj, newline=False, **dump_kwargs):
+    """先寫同目錄 temp 檔再 os.replace 原子替換，中斷不留半截 JSON。"""
+    tmp_path = f"{path}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(obj, f, **dump_kwargs)
+        if newline:
+            f.write("\n")
+    os.replace(tmp_path, path)
+
+
 # 證交所端點。舊路徑目前仍可用且較穩定，rwd 路徑作為備援。
 TWT38U_URLS = [
     "https://www.twse.com.tw/fund/TWT38U?date={d}&response={fmt}",
@@ -395,19 +406,18 @@ def collect_day(out_dir: str, day: str, force: bool = False) -> str:
     items.sort(key=lambda x: x["code"])
 
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(
-            {
-                "date": day,
-                "fetched_at": datetime.now(TPE).isoformat(timespec="seconds"),
-                "count": len(items),
-                "has_quotes": bool(quotes),
-                "items": items,
-            },
-            f,
-            ensure_ascii=False,
-            separators=(",", ":"),
-        )
+    _atomic_write_json(
+        path,
+        {
+            "date": day,
+            "fetched_at": datetime.now(TPE).isoformat(timespec="seconds"),
+            "count": len(items),
+            "has_quotes": bool(quotes),
+            "items": items,
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
     log(f"  {day} 寫入 {len(items)} 檔"
         f"{'（含行情）' if quotes else '（無行情）'}")
     return "ok"
@@ -594,8 +604,7 @@ def main() -> int:
     log("重建 summary…")
     summary = build_summary(out_dir, args.window)
     path = os.path.join(out_dir, "summary.json")
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(summary, f, ensure_ascii=False, separators=(",", ":"))
+    _atomic_write_json(path, summary, ensure_ascii=False, separators=(",", ":"))
     size_kb = os.path.getsize(path) / 1024
     log(f"summary.json 完成：{summary['count']} 檔 / "
         f"{len(summary['dates'])} 個交易日 / {size_kb:.0f} KB "

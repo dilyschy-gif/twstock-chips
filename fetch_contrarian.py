@@ -428,6 +428,30 @@ def calc_ntheory_score(scan_data):
     return min(score, 45)
 
 
+def _col_letter(n):
+    letters = ""
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        letters = chr(65 + rem) + letters
+    return letters
+
+
+def _overwrite_values(ws, values):
+    """先寫新資料、成功後才清殘列/殘欄，取代 clear() 先於 update()。
+
+    update 失敗時舊資料還在，不會整張表被清空。
+    """
+    width = max((len(row) for row in values), default=0)
+    ws.update(range_name="A1", values=values)
+    clears = []
+    if ws.row_count > len(values):
+        clears.append(f"A{len(values) + 1}:{_col_letter(ws.col_count)}{ws.row_count}")
+    if width and ws.col_count > width:
+        clears.append(f"{_col_letter(width + 1)}1:{_col_letter(ws.col_count)}{len(values)}")
+    if clears:
+        ws.batch_clear(clears)
+
+
 def write_results(gc, formal_list, watch_list, light, change_pct, change_pts, threshold):
     sh = get_sheet(gc)
     try:
@@ -435,28 +459,22 @@ def write_results(gc, formal_list, watch_list, light, change_pct, change_pts, th
     except gspread.exceptions.WorksheetNotFound:
         ws = sh.add_worksheet(title=SHEET_OUTPUT, rows=500, cols=20)
 
-    ws.clear()
     now = taipei_now().strftime("%Y/%m/%d %H:%M")
-
-    ws.update(
-        range_name="A1",
-        values=[[
-            f"掃描時間：{now}",
-            f"大盤燈號：{light}",
-            f"漲跌幅：{change_pct}%（{change_pts}點）",
-            f"正式門檻：{threshold}",
-            f"觀察門檻：{OBSERVE_THRESHOLD}",
-            f"正式：{len(formal_list)} 檔",
-            f"觀察：{len(watch_list)} 檔",
-        ]]
-    )
+    meta = [
+        f"掃描時間：{now}",
+        f"大盤燈號：{light}",
+        f"漲跌幅：{change_pct}%（{change_pts}點）",
+        f"正式門檻：{threshold}",
+        f"觀察門檻：{OBSERVE_THRESHOLD}",
+        f"正式：{len(formal_list)} 檔",
+        f"觀察：{len(watch_list)} 檔",
+    ]
 
     headers = [
         "類別", "代號", "名稱", "收盤價", "漲跌%", "成交量(張)",
         "相對抗跌度", "投信連買(日)", "外資連買(日)",
         "N字目標", "BB訊號", "帶寬%", "法人分", "N字分", "抗跌分", "總分"
     ]
-    ws.update(range_name="A3", values=[headers])
 
     data_rows = []
 
@@ -476,10 +494,14 @@ def write_results(gc, formal_list, watch_list, light, change_pct, change_pts, th
             c["contrarian_score"], c["total_score"]
         ])
 
-    if data_rows:
-        ws.update(range_name="A4", values=data_rows)
-    else:
-        ws.update(range_name="A4", values=[["無資料", "主掃描來源沒有可用股票資料，或全部低於觀察門檻", "", "", "", "", "", "", "", "", "", "", "", "", "", ""]])
+    if not data_rows:
+        data_rows = [["無資料", "主掃描來源沒有可用股票資料，或全部低於觀察門檻"] + [""] * 14]
+
+    # 一次寫完整張表（meta/空白列/表頭/資料），成功後才清殘列，
+    # 不再 clear() 先於 update() 讓失敗時整表被清空。
+    width = len(headers)
+    values = [meta + [""] * (width - len(meta)), [""] * width, headers] + data_rows
+    _overwrite_values(ws, values)
 
     print(f"\n已寫入「{SHEET_OUTPUT}」分頁，正式 {len(formal_list)} 檔，觀察 {len(watch_list)} 檔")
 

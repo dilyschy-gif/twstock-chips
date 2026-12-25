@@ -139,12 +139,15 @@ def write_to_sheets(wb, rows):
         sheet.append_row(headers)
         print(f"已建立「{SHEET_NAME}」分頁")
 
-    # 清空舊資料（保留表頭），整批覆寫最新資料
-    last_row = sheet.row_count
-    if sheet.acell("A2").value:
-        sheet.batch_clear([f"A2:L{max(last_row, 100)}"])
+    if not rows:
+        print("無新資料，保留既有美股資料不覆寫")
+        return
 
-    sheet.update("A2", rows, value_input_option="USER_ENTERED")
+    # 先寫新資料、成功後才清殘列，取代先清空再寫（失敗時舊資料還在）
+    sheet.update(range_name="A2", values=rows, value_input_option="USER_ENTERED")
+    last_written = 1 + len(rows)
+    if sheet.row_count > last_written:
+        sheet.batch_clear([f"A{last_written + 1}:L{sheet.row_count}"])
     print(f"✅ 寫入 {len(rows)} 檔美股資料")
 
 # ══════════ 主程式 ══════════

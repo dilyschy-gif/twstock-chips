@@ -222,14 +222,37 @@ def worksheet_or_create(sh, title: str, rows: int = 2000, cols: int = 5):
         return sh.add_worksheet(title=title, rows=rows, cols=cols)
 
 
+def _col_letter(n):
+    letters = ""
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        letters = chr(65 + rem) + letters
+    return letters
+
+
+def _overwrite_values(ws, values):
+    """先寫新資料、成功後才清殘列/殘欄，取代 clear() 先於 update()。
+
+    update 失敗時舊資料還在，不會整張表被清空。
+    """
+    width = max((len(row) for row in values), default=0)
+    ws.update(range_name="A1", values=values)
+    clears = []
+    if ws.row_count > len(values):
+        clears.append(f"A{len(values) + 1}:{_col_letter(ws.col_count)}{ws.row_count}")
+    if width and ws.col_count > width:
+        clears.append(f"{_col_letter(width + 1)}1:{_col_letter(ws.col_count)}{len(values)}")
+    if clears:
+        ws.batch_clear(clears)
+
+
 def write_stock_database(sh, twse_rows, tpex_rows):
     ws = worksheet_or_create(sh, SHEET_STOCK_DB)
-    ws.clear()
 
     headers = ["市場別", "股票代號", "股票名稱", "產業別"]
     all_rows = [headers] + twse_rows + tpex_rows
 
-    ws.update(range_name="A1", values=all_rows)
+    _overwrite_values(ws, all_rows)
     ws.freeze(rows=1)
 
     print(f"\n✅ 已寫入「{SHEET_STOCK_DB}」分頁")
