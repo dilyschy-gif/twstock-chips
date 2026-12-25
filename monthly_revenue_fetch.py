@@ -199,17 +199,18 @@ def get_existing_keys(sheet) -> set:
     try:
         records = sheet.get_all_values()
     except Exception as e:
-        print(f"  讀取既有資料失敗（視為空表）: {e}")
-        return set()
+        # fail-closed：讀不到既有資料就中止，絕不視為空表，
+        # 否則暫時性讀取錯誤會讓整批資料重複 append。
+        raise RuntimeError(f"讀取既有月營收資料失敗，中止寫入以避免重複附加: {e}") from e
     if len(records) < 2:
         return set()
     header = records[0]
     try:
         ym_idx = header.index("資料年月")
         id_idx = header.index("代號")
-    except ValueError:
-        print("  既有表頭欄位跟預期不符，無法比對重複，本次將直接附加全部資料")
-        return set()
+    except ValueError as e:
+        # fail-closed：表頭不符就無法比對重複，中止寫入而非直接附加全部資料。
+        raise RuntimeError("既有月營收表頭欄位跟預期不符，無法比對重複，中止寫入") from e
     keys = set()
     for row in records[1:]:
         if len(row) > max(ym_idx, id_idx):

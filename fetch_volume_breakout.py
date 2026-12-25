@@ -52,11 +52,11 @@ def get_candidate_codes(wb):
         sheet = wb.worksheet(CHIPS_SHEET)
     except gspread.WorksheetNotFound:
         print(f"找不到「{CHIPS_SHEET}」分頁")
-        return []
+        return [], {}
 
     all_values = sheet.get_all_values()
     if len(all_values) < 2:
-        return []
+        return [], {}
 
     headers = all_values[0]
     try:
@@ -68,11 +68,11 @@ def get_candidate_codes(wb):
         sitc_idx    = headers.index("投信買賣超(張)")
     except ValueError as e:
         print(f"籌碼面資料欄位缺失: {e}")
-        return []
+        return [], {}
 
-    dates = [row[date_idx] for row in all_values[1:] if row[date_idx]]
+    dates = [row[date_idx] for row in all_values[1:] if len(row) > date_idx and row[date_idx]]
     if not dates:
-        return []
+        return [], {}
     latest_date = max(dates)
     print(f"籌碼面最新日期：{latest_date}")
 
@@ -80,7 +80,7 @@ def get_candidate_codes(wb):
     name_market = {}
 
     for row in all_values[1:]:
-        if len(row) <= max(date_idx, code_idx, foreign_idx, sitc_idx):
+        if len(row) <= max(date_idx, code_idx, name_idx, market_idx, foreign_idx, sitc_idx):
             continue
         if row[date_idx] != latest_date:
             continue
