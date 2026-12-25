@@ -251,6 +251,12 @@ def _request_url(etf_code: str, date_range: int = FETCH_RANGE) -> str:
 
 def fetch_fund_portfolios(fund: dict[str, Any]) -> dict[str, dict[str, dict[str, Any]]]:
     payload = _request_json(_request_url(fund["code"]))
+    api_error = payload.get("Error")
+    if isinstance(api_error, dict) and api_error:
+        raise ValueError(
+            f"{fund['code']} 來源回傳錯誤 "
+            f"{api_error.get('Code', '')}：{api_error.get('Message', '未知錯誤')}"
+        )
     title = payload.get("Title")
     rows = payload.get("Data")
     if not isinstance(title, list) or not isinstance(rows, list):
@@ -941,7 +947,12 @@ def _summary(reports: list[dict[str, Any]], batch_date: str) -> dict[str, Any]:
         "priority_etfs": sum(report.get("priority", False) for report in reports),
         "domestic_etfs": sum(report.get("category") == "domestic" for report in reports),
         "foreign_etfs": sum(report.get("category") == "foreign" for report in reports),
-        "updated_etfs": sum(report.get("data_date") == batch_date for report in reports),
+        # 沿用快照（fetch_error）的基金即使 data_date 等於凍結的 batch_date，
+        # 也不算本次更新，避免全數抓取失敗時仍顯示「已更新 N 檔」。
+        "updated_etfs": sum(
+            report.get("data_date") == batch_date and not report.get("fetch_error")
+            for report in reports
+        ),
         "delayed_etfs": sum(
             bool(report.get("data_date")) and report.get("data_date") < batch_date
             for report in reports
@@ -966,7 +977,8 @@ def _payload_signature(payload: dict[str, Any]) -> dict[str, Any]:
             "consensus",
             "etfs",
             "errors",
-            "freshness",
+            # 不含 freshness：lag_trading_days 每日遞增，會讓零資料變更也
+            # 重寫並提交整份 active-etf.json；落後天數前端會自行計算。
         )
     }
     history = payload.get("history")
@@ -1034,6 +1046,7 @@ def rebuild_history(
     snapshot_funds: dict[str, dict[str, Any]],
     current_batch_date: str,
     current_generated_at: str,
+    fetch_errors: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     existing_by_date = {
         item["batch_date"]: item
@@ -1041,9 +1054,53 @@ def rebuild_history(
         if isinstance(item, dict) and item.get("batch_date")
     }
     dates = sorted({*existing_by_date, current_batch_date})[-MAX_HISTORY_BATCHES:]
+    # snapshot 只保留最近 MAX_SNAPSHOT_DATES 個日期，窗口外的舊 batch
+    # 無法由 snapshot 重建；直接保留既有歷史條目，避免被覆寫成 unavailable。
+    snapshot_dates = [
+        snapshot.get("date", "")
+        for fund_state in snapshot_funds.values()
+        for snapshot in fund_state.get("snapshots", [])
+        if isinstance(snapshot, dict) and snapshot.get("date")
+    ]
+    window_start = min(snapshot_dates) if snapshot_dates else current_batch_date
     history = []
     for batch_date in dates:
+        existing_entry = existing_by_date.get(batch_date)
+        if (
+            existing_entry is not None
+            and batch_date < window_start
+            and batch_date != current_batch_date
+        ):
+            history.append(existing_entry)
+            continue
         reports = _reports_as_of(universe, snapshot_funds, batch_date)
+        if batch_date == current_batch_date and fetch_errors:
+            for report in reports:
+                if report["code"] in fetch_errors:
+                    report["fetch_error"] = fetch_errors[report["code"]]
+        if existing_entry is not None and batch_date != current_batch_date:
+            # 個別基金的 snapshot 已被裁切時，重建結果會退化為
+            # unavailable/baseline 或較舊的 data_date；保留既有報告。
+            existing_reports = {
+                item.get("code"): item
+                for item in existing_entry.get("etfs", [])
+                if isinstance(item, dict) and item.get("code")
+            }
+            merged_reports = []
+            for report in reports:
+                existing_report = existing_reports.get(report["code"])
+                if existing_report and (
+                    (existing_report.get("data_date") or "")
+                    > (report.get("data_date") or "")
+                    or (
+                        report.get("status") in ("unavailable", "baseline")
+                        and existing_report.get("data_date")
+                    )
+                ):
+                    merged_reports.append(existing_report)
+                else:
+                    merged_reports.append(report)
+            reports = merged_reports
         generated_at = (
             current_generated_at
             if batch_date == current_batch_date
@@ -1173,6 +1230,7 @@ def build_outputs(
         snapshot_funds,
         batch_date,
         generated_at,
+        fetch_errors=errors,
     )
     return payload, snapshot_payload
 
@@ -1238,6 +1296,14 @@ def main() -> int:
             if payload_changed or snapshot_changed
             else "資料日期與內容未變，無需更新"
         )
+        if freshness.get("all_fetch_failed"):
+            print(
+                "[ERROR] 全部主動ETF抓取失敗，資料停留在 "
+                f"{payload['batch_date']}；以非零狀態結束讓 CI 示警，"
+                "避免綠燈掩蓋來源故障",
+                file=sys.stderr,
+            )
+            return 1
         return 0
     except Exception as error:
         print(f"主動ETF經理人雷達更新失敗：{error}", file=sys.stderr)

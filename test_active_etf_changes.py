@@ -1,6 +1,10 @@
 import unittest
+from unittest.mock import patch
 
+import fetch_active_etf_changes as radar
 from fetch_active_etf_changes import (
+    _payload_signature,
+    _summary,
     build_consensus,
     build_report,
     build_report_from_snapshots,
@@ -9,6 +13,7 @@ from fetch_active_etf_changes import (
     merge_history,
     merge_snapshot_fund,
     parse_portfolios,
+    rebuild_history,
 )
 
 
@@ -253,6 +258,106 @@ class ActiveEtfChangesTest(unittest.TestCase):
     def test_manager_name_parsing(self):
         self.assertEqual("第一金", manager_from_name("主動第一金優股息"))
         self.assertEqual("統一", manager_from_name("主動統一升級50"))
+
+    def test_summary_updated_etfs_excludes_snapshot_fallback(self):
+        reports = [
+            {"data_date": "20260930", "fetch_error": "來源回傳錯誤 101：Auth Failed"},
+            {"data_date": "20260930", "fetch_error": None},
+            {"data_date": "20260929", "fetch_error": None},
+        ]
+        summary = _summary(reports, "20260930")
+        self.assertEqual(1, summary["updated_etfs"])
+        self.assertEqual(1, summary["delayed_etfs"])
+
+    def test_payload_signature_ignores_daily_freshness_lag(self):
+        base = {
+            "batch_date": "20260930",
+            "summary": {"updated_etfs": 0},
+            "etfs": [],
+            "errors": {"00981A": "x"},
+            "history": [{"batch_date": "20260930", "generated_at": "a"}],
+            "freshness": {"lag_trading_days": 61, "stale": True},
+        }
+        next_day = {
+            **base,
+            "history": [{"batch_date": "20260930", "generated_at": "b"}],
+            "freshness": {"lag_trading_days": 62, "stale": True},
+        }
+        self.assertEqual(_payload_signature(base), _payload_signature(next_day))
+
+    def test_rebuild_history_preserves_batches_outside_snapshot_window(self):
+        old_entry = {
+            "batch_date": "20260723",
+            "generated_at": "old",
+            "summary": {"updated_etfs": 1},
+            "consensus": {"domestic": {}, "foreign": {}},
+            "etfs": [{"code": "00999A", "status": "ok", "data_date": "20260723"}],
+        }
+        snapshot_funds = {
+            "00999A": {
+                "snapshots": [
+                    {
+                        "date": "20260929",
+                        "holdings": [
+                            {
+                                "symbol": "2330",
+                                "name": "台積電",
+                                "market_code": "TW",
+                                "market": "台灣",
+                                "shares": 100000,
+                                "lots": 100,
+                                "weight": 10,
+                                "unit": "股",
+                            }
+                        ],
+                    },
+                    {
+                        "date": "20260930",
+                        "holdings": [
+                            {
+                                "symbol": "2330",
+                                "name": "台積電",
+                                "market_code": "TW",
+                                "market": "台灣",
+                                "shares": 110000,
+                                "lots": 110,
+                                "weight": 11,
+                                "unit": "股",
+                            }
+                        ],
+                    },
+                ]
+            }
+        }
+        history = rebuild_history(
+            [old_entry], [fund()], snapshot_funds, "20260930", "now"
+        )
+        self.assertEqual(old_entry, history[0])
+        self.assertEqual("20260930", history[-1]["batch_date"])
+
+    def test_main_returns_nonzero_when_all_fetches_failed(self):
+        payload = {
+            "batch_date": "20260930",
+            "summary": {
+                "tracked_etfs": 41,
+                "added": 0,
+                "removed": 0,
+                "increased": 0,
+                "decreased": 0,
+            },
+            "errors": {"00981A": "來源回傳錯誤 101：Auth Failed"},
+            "freshness": {
+                "stale": True,
+                "lag_trading_days": 62,
+                "all_fetch_failed": True,
+            },
+        }
+        with (
+            patch.object(radar, "_read_json", return_value={}),
+            patch.object(radar, "build_outputs", return_value=(payload, {})),
+            patch.object(radar, "write_outputs", return_value=(False, False)),
+        ):
+            self.assertEqual(1, radar.main())
 
 
 if __name__ == "__main__":
