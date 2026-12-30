@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-29T18:26:09.127648+00:00",
-  "generated_at_taipei": "2026/12/30 02:26",
+  "generated_at": "2026-12-30T18:11:39.697668+00:00",
+  "generated_at_taipei": "2026/12/31 02:11",
   "data_date": "2026-12-24",
   "source": "Google Sheet",
   "sheet_tab": "選股結果",
@@ -9688,22 +9688,22 @@
     "total_signals": 1455,
     "horizons": {
       "5": {
-        "n": 1220,
-        "win_rate_pct": 46.6,
-        "avg_return_pct": 1.29,
-        "median_return_pct": -0.58
+        "n": 1219,
+        "win_rate_pct": 46.7,
+        "avg_return_pct": 1.28,
+        "median_return_pct": -0.56
       },
       "10": {
-        "n": 1207,
-        "win_rate_pct": 40.9,
-        "avg_return_pct": 0.21,
-        "median_return_pct": -2.06
+        "n": 1204,
+        "win_rate_pct": 40.6,
+        "avg_return_pct": 0.12,
+        "median_return_pct": -2.09
       },
       "20": {
-        "n": 1183,
+        "n": 1186,
         "win_rate_pct": 36.3,
-        "avg_return_pct": -3.42,
-        "median_return_pct": -4.48
+        "avg_return_pct": -3.55,
+        "median_return_pct": -4.46
       }
     },
     "recent": [
